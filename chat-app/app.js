@@ -193,6 +193,31 @@ const sharedPetSpecies = document.getElementById("shared-pet-species");
 const musicModal = document.getElementById("music-modal");
 const musicPlaylistElement = document.getElementById("music-playlist");
 const musicLinkForm = document.getElementById("music-link-form");
+const musicLibrarySelect = document.getElementById("music-playlist-select");
+const musicCreatePlaylistForm = document.getElementById("music-create-playlist-form");
+const musicNewPlaylistName = document.getElementById("music-new-playlist-name");
+const musicProgressRange = document.getElementById("music-progress-range");
+const musicCurrentTime = document.getElementById("music-time-current");
+const musicDuration = document.getElementById("music-time-duration");
+const musicToggleButton = document.getElementById("music-toggle-btn");
+const musicShuffleButton = document.getElementById("music-shuffle-btn");
+const musicRepeatButton = document.getElementById("music-repeat-btn");
+const musicMiniPlayer = document.getElementById("music-mini-player");
+const musicMiniScreen = document.getElementById("music-mini-screen");
+const musicMiniTitle = document.getElementById("music-mini-title");
+const musicMiniStatus = document.getElementById("music-mini-status");
+const musicMiniProgress = document.getElementById("music-mini-progress");
+const musicMiniToggleButton = document.getElementById("music-mini-toggle-btn");
+const musicMiniPreviousButton = document.getElementById("music-mini-previous-btn");
+const musicMiniNextButton = document.getElementById("music-mini-next-btn");
+const musicMiniExpandButton = document.getElementById("music-mini-expand-btn");
+const musicMiniCloseButton = document.getElementById("music-mini-close-btn");
+const musicMinimizeButton = document.getElementById("music-minimize-btn");
+const musicSearchForm = document.getElementById("music-search-form");
+const musicSearchInput = document.getElementById("music-search-input");
+const musicSearchSubmit = document.getElementById("music-search-submit");
+const musicSearchStatus = document.getElementById("music-search-status");
+const musicSearchResults = document.getElementById("music-search-results");
 const musicLinkInput = document.getElementById("music-link-input");
 const musicLinkName = document.getElementById("music-link-name");
 const musicTrackName = document.getElementById("music-track-name");
@@ -215,14 +240,26 @@ const musicInviteDeclineButton = document.getElementById("music-invite-decline")
 const sharedTheaterPanel = document.getElementById("shared-theater-panel");
 const sharedTheaterScreen = document.getElementById("shared-theater-screen");
 const sharedTheaterTitle = document.getElementById("shared-theater-title");
+const sharedTheaterParticipants = document.getElementById("shared-theater-participants");
 const sharedTheaterPlayPauseButton = document.getElementById("shared-theater-play-pause-btn");
 const sharedTheaterStopButton = document.getElementById("shared-theater-stop-btn");
 const sharedTheaterCollapseButton = document.getElementById("shared-theater-collapse-btn");
 const sharedTheaterLeaveButton = document.getElementById("shared-theater-leave-btn");
 const musicEmbedWrap = musicYouTubeFrame?.parentElement;
 let musicPlaylist = [];
+let musicLibrary = [];
+let activeMusicPlaylistId = "default";
+let musicFavorites = [];
+let musicHistory = [];
+let musicLibraryView = "playlist";
 let currentMusicIndex = -1;
 let currentMusicTrack = null;
+let musicShuffle = false;
+let musicRepeatMode = "off";
+let musicSharedParticipants = new Set();
+let draggedMusicIndex = -1;
+let musicMiniVisible = false;
+let musicSeeking = false;
 let youtubePlayer = null;
 let youtubePlayerReady = false;
 let youtubePlayerPromise = null;
@@ -365,8 +402,14 @@ function signOut(reload = true) {
     pinnedRooms = [];
     unreadCounts = {};
     musicPlaylist = [];
+    musicLibrary = [];
+    musicFavorites = [];
+    musicHistory = [];
     currentMusicIndex = -1;
     currentMusicTrack = null;
+    musicSharedParticipants.clear();
+    musicMiniVisible = false;
+    musicMiniPlayer?.classList.add("hidden");
     renderMusicPlaylist();
     updateMusicShareControls();
     if (musicTrackName) musicTrackName.textContent = "Chưa chọn bài hát";
@@ -1595,6 +1638,7 @@ function connectWebSocket(room, username) {
                 musicSyncActive = false;
                 musicSyncRoom = "";
                 musicSyncLeader = "";
+                musicSharedParticipants.clear();
                 if (musicShareStatus) musicShareStatus.textContent = data.message;
                 setSharedTheaterVisible(false);
                 updateMusicShareControls();
@@ -3381,7 +3425,7 @@ if (backUsersBtn) {
     });
 }
 
-function createFriendItem(user, actions = []) {
+function createFriendItem(user, actions = [], onSelect = null) {
     const item = document.createElement("article");
     item.className = "friend-item";
     const avatar = document.createElement("img");
@@ -3395,13 +3439,23 @@ function createFriendItem(user, actions = []) {
     const bio = document.createElement("span");
     bio.textContent = user.bio || "Thành viên Chat Realtime";
     identity.append(name, bio);
-    item.append(avatar, identity);
+    if (onSelect) {
+        const openButton = document.createElement("button");
+        openButton.type = "button";
+        openButton.className = "friend-item-open";
+        openButton.setAttribute("aria-label", `Mở trò chuyện với ${user.username}`);
+        openButton.append(avatar, identity);
+        openButton.addEventListener("click", onSelect);
+        item.append(openButton);
+    } else {
+        item.append(avatar, identity);
+    }
     for (const action of actions) {
         const button = document.createElement("button");
         button.type = "button";
         button.className = action.className || "friend-item-action";
         button.textContent = action.label;
-        button.addEventListener("click", action.onClick);
+        button.addEventListener("click", () => action.onClick(button));
         item.append(button);
     }
     return item;
@@ -3420,9 +3474,10 @@ async function loadFriendLists() {
     friendRequestsList.setAttribute("aria-busy", "true");
     friendsList.setAttribute("aria-busy", "true");
     try {
-        const [requests, friends] = await Promise.all([
+        const [requests, friends, contacts] = await Promise.all([
             apiFetch("/friend-requests"),
             apiFetch("/friends"),
+            apiFetch("/contacts"),
         ]);
         friendRequestsList.replaceChildren();
         if (!requests.length) showFriendListMessage(friendRequestsList, "Chưa có lời mời kết bạn.");
@@ -3453,11 +3508,14 @@ async function loadFriendLists() {
             friendRequestsList.append(createFriendItem(request, [accept, decline]));
         }
 
+        const directory = new Map();
+        for (const contact of contacts) directory.set(contact.username, contact);
+        for (const friend of friends) directory.set(friend.username, friend);
         friendsList.replaceChildren();
-        if (!friends.length) showFriendListMessage(friendsList, "Bạn chưa có bạn bè. Hãy tìm bằng số điện thoại.");
-        for (const friend of friends) {
+        if (!directory.size) showFriendListMessage(friendsList, "Danh bạ trống. Hãy tìm bạn bằng số điện thoại.");
+        for (const friend of directory.values()) {
             const chat = {
-                label: "Nhắn tin",
+                label: "Mở trò chuyện",
                 className: "friend-item-action primary",
                 onClick: () => {
                     contactsModal?.classList.add("hidden");
@@ -3515,27 +3573,37 @@ friendSearchForm?.addEventListener("submit", async (event) => {
     friendSearchResult.classList.add("hidden");
     try {
         const user = await apiFetch(`/friends/search?phone=${encodeURIComponent(phone)}`);
-        const addButton = document.createElement("button");
-        addButton.type = "button";
-        addButton.className = "friend-item-action primary";
-        addButton.textContent = "Kết bạn";
-        addButton.addEventListener("click", async () => {
-            addButton.disabled = true;
-            try {
-                await apiFetch("/friend-requests", {
-                    method: "POST",
-                    body: JSON.stringify({ phone }),
-                });
-                addButton.textContent = "Đã gửi lời mời";
-                if (friendSearchStatus) friendSearchStatus.textContent = "Đã gửi lời mời kết bạn.";
-            } catch (error) {
-                addButton.disabled = false;
-                alert(error.message || "Không thể gửi lời mời kết bạn.");
-            }
-        });
-        friendSearchResult.append(createFriendItem(user, [addButton]));
+        const openChat = () => {
+            contactsModal?.classList.add("hidden");
+            switchPrivateChat(user.username, user.avatar_url);
+        };
+        const chatAction = {
+            label: "Mở trò chuyện",
+            className: "friend-item-action primary",
+            onClick: openChat,
+        };
+        const addAction = {
+            label: "Kết bạn",
+            className: "friend-item-action primary",
+            onClick: async (addButton) => {
+                addButton.disabled = true;
+                try {
+                    await apiFetch("/friend-requests", {
+                        method: "POST",
+                        body: JSON.stringify({ phone }),
+                    });
+                    addButton.textContent = "Đã gửi lời mời";
+                    if (friendSearchStatus) friendSearchStatus.textContent = "Đã gửi lời mời kết bạn.";
+                } catch (error) {
+                    addButton.disabled = false;
+                    alert(error.message || "Không thể gửi lời mời kết bạn.");
+                }
+            },
+        };
+        friendSearchResult.append(createFriendItem(user, [chatAction, addAction], openChat));
         friendSearchResult.classList.remove("hidden");
-        friendSearchStatus.textContent = "Đã tìm thấy tài khoản.";
+        friendSearchStatus.textContent = "Đã tìm thấy và lưu vào danh bạ.";
+        await loadFriendLists();
     } catch (error) {
         friendSearchStatus.textContent = error.message || "Không tìm thấy tài khoản.";
     }
@@ -3702,14 +3770,71 @@ function parseYouTubeLink(value) {
 }
 
 function musicStorageKey(username) {
+    return `chat_youtube_library_${username}`;
+}
+
+function legacyMusicStorageKey(username) {
     return `chat_youtube_playlist_${username}`;
+}
+
+function getActiveMusicPlaylist() {
+    let active = musicLibrary.find((playlist) => playlist.id === activeMusicPlaylistId);
+    if (!active) {
+        active = musicLibrary[0];
+        activeMusicPlaylistId = active?.id || "";
+    }
+    if (!active) {
+        active = { id: "default", name: "Danh sách của tôi", tracks: [] };
+        musicLibrary = [active];
+        activeMusicPlaylistId = active.id;
+    }
+    musicPlaylist = active.tracks;
+    return active;
+}
+
+function normalizeMusicTracks(entries) {
+    if (!Array.isArray(entries)) return [];
+    return entries.slice(0, 100).flatMap((entry) => {
+        if (!entry || typeof entry.sourceUrl !== "string" || typeof entry.name !== "string") return [];
+        const parsed = parseYouTubeLink(entry.sourceUrl);
+        return parsed ? [{ ...parsed, name: entry.name.slice(0, 100), sourceUrl: entry.sourceUrl }] : [];
+    });
+}
+
+function normalizeMusicHistory(entries) {
+    if (!Array.isArray(entries)) return [];
+    return entries.slice(0, 100).flatMap((entry) => {
+        if (!entry || typeof entry.sourceUrl !== "string" || typeof entry.name !== "string") return [];
+        const parsed = parseYouTubeLink(entry.sourceUrl);
+        return parsed ? [{
+            ...parsed,
+            name: entry.name.slice(0, 100),
+            sourceUrl: entry.sourceUrl,
+            playedAt: Number.isFinite(entry.playedAt) ? entry.playedAt : 0,
+        }] : [];
+    });
 }
 
 function saveYouTubePlaylist() {
     try {
-        localStorage.setItem(musicStorageKey(currentUsername), JSON.stringify(
-            musicPlaylist.map(({ name, sourceUrl }) => ({ name, sourceUrl }))
-        ));
+        getActiveMusicPlaylist();
+        localStorage.setItem(musicStorageKey(currentUsername), JSON.stringify({
+            version: 2,
+            activePlaylistId: activeMusicPlaylistId,
+            playlists: musicLibrary.map(({ id, name, tracks }) => ({
+                id,
+                name,
+                tracks: tracks.map(({ name: trackName, sourceUrl }) => ({ name: trackName, sourceUrl })),
+            })),
+            favorites: musicFavorites.map(({ name, sourceUrl }) => ({ name, sourceUrl })),
+            history: musicHistory.slice(0, 100).map(({ name, sourceUrl, playedAt }) => ({
+                name,
+                sourceUrl,
+                playedAt,
+            })),
+            shuffle: musicShuffle,
+            repeatMode: musicRepeatMode,
+        }));
         return true;
     } catch (error) {
         if (musicFeedback) {
@@ -3720,39 +3845,267 @@ function saveYouTubePlaylist() {
     }
 }
 
+function getVisibleMusicTracks() {
+    if (musicLibraryView === "favorites") return musicFavorites;
+    if (musicLibraryView === "history") return musicHistory;
+    return getActiveMusicPlaylist().tracks;
+}
+
+function updateMusicLibraryControls() {
+    if (musicLibrarySelect) {
+        musicLibrarySelect.replaceChildren();
+        for (const playlist of musicLibrary) {
+            const option = document.createElement("option");
+            option.value = playlist.id;
+            option.textContent = playlist.name;
+            option.selected = playlist.id === activeMusicPlaylistId;
+            musicLibrarySelect.append(option);
+        }
+    }
+    document.querySelectorAll("[data-music-library-view]").forEach((button) => {
+        const active = button.dataset.musicLibraryView === musicLibraryView;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+    });
+    if (musicShuffleButton) {
+        musicShuffleButton.textContent = `🔀 Trộn: ${musicShuffle ? "bật" : "tắt"}`;
+        musicShuffleButton.setAttribute("aria-pressed", String(musicShuffle));
+    }
+    if (musicRepeatButton) {
+        const labels = { off: "tắt", all: "tất cả", one: "một bài" };
+        musicRepeatButton.textContent = `🔁 Lặp: ${labels[musicRepeatMode] || "tắt"}`;
+        musicRepeatButton.setAttribute("aria-label", `Chế độ lặp: ${labels[musicRepeatMode] || "tắt"}`);
+    }
+}
+
+function addMusicHistory(track) {
+    musicHistory = [
+        { name: track.name, sourceUrl: track.sourceUrl, playedAt: Date.now() },
+        ...musicHistory.filter((item) => item.sourceUrl !== track.sourceUrl),
+    ].slice(0, 100);
+    saveYouTubePlaylist();
+}
+
+function openMusicTrackFromLibrary(track) {
+    const active = getActiveMusicPlaylist();
+    let index = active.tracks.findIndex((item) => item.key === track.key);
+    if (index < 0) {
+        if (active.tracks.length >= 100) {
+            showToast("Playlist hiện tại đã đạt giới hạn 100 video.", "error");
+            return;
+        }
+        active.tracks.push(track);
+        index = active.tracks.length - 1;
+        if (!saveYouTubePlaylist()) return;
+    }
+    musicLibraryView = "playlist";
+    renderMusicPlaylist();
+    playMusicTrack(index);
+}
+
+function addMusicTrackToQueue(track, { prepend = false } = {}) {
+    const active = getActiveMusicPlaylist();
+    const existingIndex = active.tracks.findIndex((item) => item.key === track.key);
+    if (existingIndex >= 0) return existingIndex;
+    if (active.tracks.length >= 100) {
+        showToast("Playlist hiện tại đã đạt giới hạn 100 video.", "error");
+        return -1;
+    }
+    if (prepend) {
+        active.tracks.unshift(track);
+        if (currentMusicIndex >= 0) currentMusicIndex++;
+    }
+    else active.tracks.push(track);
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+    return active.tracks.findIndex((item) => item.key === track.key);
+}
+
 function renderMusicPlaylist() {
     if (!musicPlaylistElement) return;
     musicPlaylistElement.replaceChildren();
-    if (musicTrackCount) musicTrackCount.textContent = `${musicPlaylist.length} bài`;
-    if (!musicPlaylist.length) {
+    getActiveMusicPlaylist();
+    updateMusicLibraryControls();
+    const tracks = getVisibleMusicTracks();
+    const activePlaylist = getActiveMusicPlaylist();
+    if (musicTrackCount) {
+        musicTrackCount.textContent = musicLibraryView === "favorites" ?
+            `${tracks.length} yêu thích` :
+            musicLibraryView === "history" ? `${tracks.length} gần đây` :
+                `${activePlaylist.tracks.length} bài`;
+    }
+    if (!tracks.length) {
         const empty = document.createElement("p");
-        empty.className = "music-empty";
-        empty.textContent = "Chưa có bài hát nào được lưu.";
+        empty.className = "music-playlist-empty";
+        empty.textContent = musicLibraryView === "favorites" ? "Chưa có video yêu thích." :
+            musicLibraryView === "history" ? "Lịch sử phát đang trống." :
+                "Playlist này chưa có video nào.";
         musicPlaylistElement.append(empty);
         return;
     }
-    musicPlaylist.forEach((item, index) => {
-        const card = document.createElement("div");
-        card.className = `music-item${index === currentMusicIndex ? " active" : ""}`;
-        card.addEventListener("click", () => playMusicTrack(index));
+    tracks.forEach((item, visibleIndex) => {
+        const queueIndex = activePlaylist.tracks.findIndex((track) => track.key === item.key);
+        const card = document.createElement("li");
+        card.className = `music-track-row${item.key === currentMusicTrack?.key ? " active" : ""}`;
+        card.draggable = musicLibraryView === "playlist";
+        card.dataset.index = String(visibleIndex);
+        card.addEventListener("dragstart", (event) => {
+            if (musicLibraryView !== "playlist") return;
+            draggedMusicIndex = visibleIndex;
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("text/plain", String(visibleIndex));
+            card.classList.add("dragging");
+        });
+        card.addEventListener("dragend", () => card.classList.remove("dragging"));
+        card.addEventListener("dragover", (event) => {
+            if (musicLibraryView === "playlist") event.preventDefault();
+        });
+        card.addEventListener("drop", (event) => {
+            event.preventDefault();
+            const from = Number(event.dataTransfer.getData("text/plain"));
+            const to = visibleIndex;
+            if (musicLibraryView !== "playlist" || !Number.isInteger(from) || from === to) return;
+            reorderMusicTrack(from, to);
+        });
 
         const info = document.createElement("div");
-        info.className = "info";
+        info.className = "music-track-info";
         const title = document.createElement("h5");
         title.textContent = item.name;
         info.append(title);
+        if (musicLibraryView === "history" && item.playedAt) {
+            const playedAt = document.createElement("small");
+            playedAt.textContent = new Date(item.playedAt).toLocaleString();
+            info.append(playedAt);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "music-track-actions";
+        const playBtn = document.createElement("button");
+        playBtn.type = "button";
+        playBtn.className = "music-track-select";
+        playBtn.textContent = "▶";
+        playBtn.setAttribute("aria-label", `Phát ${item.name}`);
+        playBtn.addEventListener("click", () => {
+            if (musicLibraryView === "playlist" && queueIndex >= 0) playMusicTrack(queueIndex);
+            else openMusicTrackFromLibrary(item);
+        });
+
+        const favoriteBtn = document.createElement("button");
+        favoriteBtn.type = "button";
+        const isFavorite = musicFavorites.some((favorite) => favorite.sourceUrl === item.sourceUrl);
+        favoriteBtn.textContent = isFavorite ? "♥" : "♡";
+        favoriteBtn.title = isFavorite ? "Bỏ yêu thích" : "Thêm vào yêu thích";
+        favoriteBtn.setAttribute("aria-label", favoriteBtn.title);
+        favoriteBtn.addEventListener("click", () => toggleMusicFavorite(item));
 
         const removeBtn = document.createElement("button");
         removeBtn.type = "button";
-        removeBtn.textContent = "✕";
+        removeBtn.className = "music-track-remove";
+        removeBtn.textContent = musicLibraryView === "favorites" ? "Bỏ" : "✕";
+        removeBtn.setAttribute("aria-label", musicLibraryView === "favorites" ?
+            `Bỏ ${item.name} khỏi yêu thích` : `Xóa ${item.name} khỏi playlist`);
         removeBtn.addEventListener("click", (e) => {
             e.stopPropagation();
-            removeMusicTrack(index);
+            if (musicLibraryView === "favorites") {
+                musicFavorites = musicFavorites.filter((favorite) => favorite.sourceUrl !== item.sourceUrl);
+                saveYouTubePlaylist();
+                renderMusicPlaylist();
+            } else if (musicLibraryView === "history") {
+                musicHistory = musicHistory.filter((entry) => entry.sourceUrl !== item.sourceUrl);
+                saveYouTubePlaylist();
+                renderMusicPlaylist();
+            } else {
+                removeMusicTrack(visibleIndex);
+            }
         });
 
-        card.append(info, removeBtn);
+        actions.append(playBtn, favoriteBtn, removeBtn);
+        card.append(info, actions);
         musicPlaylistElement.append(card);
     });
+}
+
+function toggleMusicFavorite(track) {
+    const existing = musicFavorites.some((item) => item.sourceUrl === track.sourceUrl);
+    musicFavorites = existing ?
+        musicFavorites.filter((item) => item.sourceUrl !== track.sourceUrl) :
+        [{ name: track.name, sourceUrl: track.sourceUrl }, ...musicFavorites].slice(0, 100);
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+}
+
+function reorderMusicTrack(from, to) {
+    const active = getActiveMusicPlaylist();
+    if (from < 0 || from >= active.tracks.length || to < 0 || to >= active.tracks.length) return;
+    const playingKey = currentMusicTrack?.key;
+    const [track] = active.tracks.splice(from, 1);
+    active.tracks.splice(to, 0, track);
+    currentMusicIndex = playingKey ? active.tracks.findIndex((item) => item.key === playingKey) : -1;
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+}
+
+function addMusicSearchResult(result, playNow) {
+    const sourceUrl = `https://www.youtube.com/watch?v=${result.video_id}`;
+    const parsed = parseYouTubeLink(sourceUrl);
+    if (!parsed) {
+        showToast("Video YouTube không hợp lệ.", "error");
+        return;
+    }
+
+    const track = { ...parsed, name: result.title || parsed.defaultName, sourceUrl };
+    const existingIndex = getActiveMusicPlaylist().tracks.findIndex((item) => item.key === parsed.key);
+    const index = existingIndex >= 0 ? existingIndex : addMusicTrackToQueue(track);
+    if (index < 0) return;
+    const added = existingIndex < 0;
+
+    if (playNow) {
+        musicLibraryView = "playlist";
+        renderMusicPlaylist();
+        playMusicTrack(index);
+    } else {
+        showToast(added ? "Đã thêm video vào danh sách phát." : "Video đã có trong danh sách phát.");
+    }
+}
+
+function renderMusicSearchResults(items) {
+    if (!musicSearchResults) return;
+    musicSearchResults.replaceChildren();
+    for (const result of items) {
+        if (!/^[A-Za-z0-9_-]{11}$/.test(result.video_id || "")) continue;
+        const row = document.createElement("li");
+        row.className = "music-search-result";
+
+        const thumbnail = document.createElement("img");
+        thumbnail.src = result.thumbnail_url || `https://i.ytimg.com/vi/${result.video_id}/mqdefault.jpg`;
+        thumbnail.alt = "";
+        thumbnail.loading = "lazy";
+
+        const info = document.createElement("div");
+        info.className = "music-search-result-info";
+        const title = document.createElement("strong");
+        title.textContent = result.title || "YouTube video";
+        const channel = document.createElement("small");
+        channel.textContent = result.channel || "YouTube";
+
+        const actions = document.createElement("div");
+        actions.className = "music-search-result-actions";
+        const playButton = document.createElement("button");
+        playButton.type = "button";
+        playButton.textContent = "▶ Phát";
+        playButton.addEventListener("click", () => addMusicSearchResult(result, true));
+        const queueButton = document.createElement("button");
+        queueButton.type = "button";
+        queueButton.textContent = "＋ Thêm";
+        queueButton.addEventListener("click", () => addMusicSearchResult(result, false));
+        actions.append(playButton, queueButton);
+        info.append(title, channel, actions);
+        row.append(thumbnail, info);
+        musicSearchResults.append(row);
+    }
 }
 
 function updateMusicShareControls() {
@@ -3787,8 +4140,132 @@ function updateMusicShareControls() {
 function updateMusicTransportControls() {
     if (musicStopButton) musicStopButton.disabled = !currentMusicTrack;
     if (musicPreviousButton) musicPreviousButton.disabled = currentMusicIndex <= 0;
-    if (musicNextButton) musicNextButton.disabled =
-        currentMusicIndex < 0 || currentMusicIndex >= musicPlaylist.length - 1;
+    if (musicNextButton) musicNextButton.disabled = musicPlaylist.length < 2 ||
+        (!musicShuffle && musicRepeatMode !== "all" &&
+            (currentMusicIndex < 0 || currentMusicIndex >= musicPlaylist.length - 1));
+    if (musicToggleButton) musicToggleButton.disabled = !currentMusicTrack;
+    if (musicMiniTitle) musicMiniTitle.textContent = currentMusicTrack?.name || "Chưa phát nhạc";
+    if (musicMiniStatus) {
+        musicMiniStatus.textContent = musicPlaybackStatus?.textContent || "Mở trình phát để chọn video";
+    }
+    updateMusicPlaybackButtons();
+}
+
+function formatMusicTime(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+    const total = Math.floor(seconds);
+    const minutes = Math.floor(total / 60);
+    return `${minutes}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function updateMusicPlaybackButtons() {
+    const isPlaying = youtubePlayerReady && youtubePlayer?.getPlayerState() === 1;
+    const label = isPlaying ? "Ⅱ Tạm dừng" : "▶ Phát";
+    if (musicToggleButton) {
+        musicToggleButton.textContent = label;
+        musicToggleButton.setAttribute("aria-label", isPlaying ? "Tạm dừng" : "Phát");
+    }
+    if (musicMiniToggleButton) {
+        musicMiniToggleButton.textContent = isPlaying ? "Ⅱ" : "▶";
+        musicMiniToggleButton.setAttribute("aria-label", isPlaying ? "Tạm dừng" : "Phát");
+    }
+    updateSharedTheaterPlaybackButton();
+}
+
+function placeMusicPlayerFrame() {
+    if (!musicYouTubeFrame) return;
+    if (
+        sharedTheaterScreen &&
+        !sharedTheaterPanel?.classList.contains("hidden")
+    ) {
+        sharedTheaterScreen.append(musicYouTubeFrame);
+        return;
+    }
+    if (musicMiniVisible && musicMiniScreen) {
+        musicMiniScreen.append(musicYouTubeFrame);
+        return;
+    }
+    if (musicEmbedWrap && musicEmbedEmpty) {
+        musicEmbedWrap.insertBefore(musicYouTubeFrame, musicEmbedEmpty);
+    }
+}
+
+function setMusicMiniVisible(visible) {
+    if (visible && !currentMusicTrack) return;
+    musicMiniVisible = visible;
+    musicMiniPlayer?.classList.toggle("hidden", !visible);
+    if (visible) musicModal?.classList.add("hidden");
+    placeMusicPlayerFrame();
+    updateMusicTransportControls();
+}
+
+function updateMusicProgress() {
+    const duration = youtubePlayerReady && youtubePlayer ? youtubePlayer.getDuration() || 0 : 0;
+    const position = youtubePlayerReady && youtubePlayer ? youtubePlayer.getCurrentTime() || 0 : 0;
+    if (!musicSeeking) {
+        const value = duration > 0 ? Math.round((position / duration) * 1000) : 0;
+        if (musicProgressRange) musicProgressRange.value = String(value);
+        if (musicMiniProgress) musicMiniProgress.value = String(value);
+    }
+    if (musicCurrentTime) musicCurrentTime.textContent = formatMusicTime(position);
+    if (musicDuration) musicDuration.textContent = formatMusicTime(duration);
+    if (musicMiniTitle) musicMiniTitle.textContent = currentMusicTrack?.name || "Chưa phát nhạc";
+    if (musicMiniStatus) {
+        musicMiniStatus.textContent = musicPlaybackStatus?.textContent || "Mở trình phát để chọn video";
+    }
+    updateMusicPlaybackButtons();
+}
+
+function seekMusicToRange(range) {
+    if (!youtubePlayerReady || !youtubePlayer) return;
+    const duration = youtubePlayer.getDuration() || 0;
+    if (!duration) return;
+    const position = (Number(range.value) / 1000) * duration;
+    youtubePlayer.seekTo(position, true);
+    if (musicSyncActive) broadcastSharedPlaybackState(
+        youtubePlayer.getPlayerState() === 2 ? "paused" : "playing",
+    );
+    updateMusicProgress();
+}
+
+function toggleMusicPlayback() {
+    if (!currentMusicTrack) return;
+    if (musicSyncActive) {
+        toggleSharedPlayback();
+        return;
+    }
+    const state = youtubePlayerReady && youtubePlayer ? youtubePlayer.getPlayerState() : -1;
+    if (state === 1) {
+        youtubePlayer.pauseVideo();
+    } else if (state === 2) {
+        youtubePlayer.playVideo();
+    } else {
+        loadMusicInPlayer(currentMusicTrack, { playbackState: "playing" }).catch((error) => {
+            console.error("Không thể phát video:", error);
+            showMusicPlaybackError(error.message || "Không thể phát video.");
+        });
+    }
+}
+
+function playNextMusicTrack(ended = false) {
+    if (!musicPlaylist.length) return;
+    if (ended && musicRepeatMode === "one" && currentMusicIndex >= 0) {
+        playMusicTrack(currentMusicIndex);
+        return;
+    }
+    if (musicShuffle && musicPlaylist.length > 1) {
+        const choices = musicPlaylist.map((_, index) => index).filter((index) => index !== currentMusicIndex);
+        playMusicTrack(choices[Math.floor(Math.random() * choices.length)]);
+        return;
+    }
+    const nextIndex = currentMusicIndex + 1;
+    if (nextIndex < musicPlaylist.length) {
+        playMusicTrack(nextIndex);
+    } else if (musicRepeatMode === "all") {
+        playMusicTrack(0);
+    } else if (ended) {
+        if (musicPlaybackStatus) musicPlaybackStatus.textContent = "Đã phát hết playlist.";
+    }
 }
 
 function updateSharedTheaterPlaybackButton() {
@@ -3801,21 +4278,28 @@ function updateSharedTheaterPlaybackButton() {
     );
     sharedTheaterPlayPauseButton.disabled = !currentMusicTrack;
     if (sharedTheaterStopButton) sharedTheaterStopButton.disabled = !currentMusicTrack;
+    if (sharedTheaterParticipants) {
+        const participants = [...musicSharedParticipants];
+        sharedTheaterParticipants.textContent = participants.length > 1 ?
+            `Đang xem cùng: ${participants.join(", ")}` : "Chỉ bạn đang xem";
+    }
 }
 
 function setSharedTheaterVisible(visible) {
     if (!sharedTheaterPanel) return;
     sharedTheaterPanel.classList.toggle("hidden", !visible);
-    if (visible && musicYouTubeFrame && sharedTheaterScreen) {
+    if (visible) {
         musicModal?.classList.add("hidden");
-        sharedTheaterScreen.append(musicYouTubeFrame);
+        musicMiniVisible = false;
+        musicMiniPlayer?.classList.add("hidden");
+        placeMusicPlayerFrame();
         sharedTheaterPanel.classList.remove("is-collapsed");
         if (sharedTheaterCollapseButton) {
             sharedTheaterCollapseButton.textContent = "Thu nhỏ";
             sharedTheaterCollapseButton.setAttribute("aria-expanded", "true");
         }
-    } else if (!visible && musicYouTubeFrame && musicEmbedWrap && musicEmbedEmpty) {
-        musicEmbedWrap.insertBefore(musicYouTubeFrame, musicEmbedEmpty);
+    } else {
+        placeMusicPlayerFrame();
     }
     if (sharedTheaterTitle) {
         sharedTheaterTitle.textContent = currentMusicTrack?.name || "Đang chờ video...";
@@ -3843,6 +4327,7 @@ function resetMusicSyncSession(notifyPartner = false) {
     musicSyncActive = false;
     musicSyncRoom = "";
     musicSyncLeader = "";
+    musicSharedParticipants.clear();
     pendingMusicPlaybackCommand = null;
     outgoingMusicInvite = false;
     updateMusicShareControls();
@@ -4024,6 +4509,7 @@ function clearMusicPlaybackError() {
 
 function setMusicPlaybackStatus(message) {
     if (!musicPlaybackError && musicPlaybackStatus) musicPlaybackStatus.textContent = message;
+    if (!musicPlaybackError && musicMiniStatus) musicMiniStatus.textContent = message;
 }
 
 function createYouTubePlayerFrame(track) {
@@ -4149,6 +4635,7 @@ function ensureYouTubePlayer() {
                         setMusicPlaybackStatus("Video đã phát xong.");
                     }
                     updateSharedTheaterPlaybackButton();
+                    updateMusicPlaybackButtons();
                     lastObservedMusicTime = youtubePlayer.getCurrentTime() || 0;
                     if (
                         !consumeMusicPlaybackCommand(event.data) &&
@@ -4156,10 +4643,19 @@ function ensureYouTubePlayer() {
                     ) {
                         sendMusicState();
                     }
-                    if (event.data === YT.PlayerState.ENDED && musicSyncActive) {
-                        destroyYouTubePlayer();
-                        lastObservedMusicTime = 0;
-                        clearMusicPlaybackDisplay("Video đã phát xong trên tất cả thiết bị.");
+                    if (event.data === YT.PlayerState.ENDED) {
+                        if (!musicSyncActive || musicSyncLeader === currentUsername) {
+                            destroyYouTubePlayer();
+                            lastObservedMusicTime = 0;
+                            playNextMusicTrack(true);
+                            if (
+                                currentMusicIndex >= musicPlaylist.length - 1 &&
+                                musicRepeatMode !== "all" &&
+                                musicPlaybackStatus
+                            ) {
+                                clearMusicPlaybackDisplay("Video đã phát xong.");
+                            }
+                        }
                     }
                 },
                 onError: (event) => {
@@ -4234,8 +4730,10 @@ async function playMusicTrack(index) {
     if (index < 0 || index >= musicPlaylist.length) return;
     currentMusicIndex = index;
     currentMusicTrack = musicPlaylist[index];
+    addMusicHistory(currentMusicTrack);
     renderMusicPlaylist();
     updateMusicShareControls();
+    updateMusicTransportControls();
     try {
         await loadMusicInPlayer(currentMusicTrack);
         if (musicSyncActive) sendMusicState();
@@ -4263,7 +4761,8 @@ function applyRemoteMusicState(data) {
     };
     if (trackChanged) {
         currentMusicTrack = track;
-        currentMusicIndex = musicPlaylist.findIndex((item) => item.key === incomingKey);
+        currentMusicIndex = addMusicTrackToQueue(track);
+        addMusicHistory(track);
         renderMusicPlaylist();
         loadMusicInPlayer(track, {
             position: data.position,
@@ -4323,6 +4822,7 @@ function handleMusicSyncEvent(data) {
         musicSyncActive = true;
         musicSyncRoom = currentRoom;
         musicSyncLeader = data.sender;
+        musicSharedParticipants = new Set([data.sender, currentUsername]);
         outgoingMusicInvite = false;
         currentMusicTrack = {
             key: `${data.video_id || ""}:${data.playlist_id || ""}`,
@@ -4333,7 +4833,7 @@ function handleMusicSyncEvent(data) {
                 `https://www.youtube.com/watch?v=${encodeURIComponent(data.video_id)}` :
                 `https://www.youtube.com/playlist?list=${encodeURIComponent(data.playlist_id)}`,
         };
-        currentMusicIndex = musicPlaylist.findIndex((item) => item.key === currentMusicTrack.key);
+        currentMusicIndex = addMusicTrackToQueue(currentMusicTrack);
         renderMusicPlaylist();
         setSharedTheaterVisible(true);
         updateMusicShareControls();
@@ -4354,7 +4854,15 @@ function handleMusicSyncEvent(data) {
         outgoingMusicInvite = false;
         return;
     }
-    if (data.action === "join" && outgoingMusicInvite) {
+    if (data.action === "join") {
+        if (musicSyncActive && currentRoom === musicSyncRoom) {
+            musicSharedParticipants.add(currentUsername);
+            musicSharedParticipants.add(data.sender);
+            updateSharedTheaterPlaybackButton();
+        }
+        if (!outgoingMusicInvite) return;
+        musicSharedParticipants.add(currentUsername);
+        musicSharedParticipants.add(data.sender);
         outgoingMusicInvite = false;
         musicSyncActive = true;
         musicSyncRoom = currentRoom;
@@ -4365,6 +4873,8 @@ function handleMusicSyncEvent(data) {
         return;
     }
     if (data.action === "state") {
+        musicSharedParticipants.add(data.sender);
+        updateSharedTheaterPlaybackButton();
         if (pendingMusicInvite?.sender === data.sender && !musicSyncActive) {
             pendingMusicInvite = data;
             if (musicInviteDescription) {
@@ -4383,6 +4893,8 @@ function handleMusicSyncEvent(data) {
         return;
     }
     if (data.action === "leave" && musicSyncActive && currentRoom === musicSyncRoom) {
+        musicSharedParticipants.delete(data.sender);
+        updateSharedTheaterPlaybackButton();
         if (currentRoom.startsWith("group_")) {
             if (musicShareStatus) musicShareStatus.textContent = `${data.sender} đã rời rạp xem chung.`;
             return;
@@ -4404,6 +4916,7 @@ if (musicShareButton) {
             return;
         }
         outgoingMusicInvite = true;
+        musicSharedParticipants = new Set([currentUsername]);
         if (!currentRoom.startsWith("group_")) {
             musicSyncActive = true;
             musicSyncRoom = currentRoom;
@@ -4422,6 +4935,7 @@ if (musicShareButton) {
 if (musicLeaveShareButton) {
     musicLeaveShareButton.addEventListener("click", () => {
         sendMusicSignal({ action: "leave" });
+        musicSharedParticipants.delete(currentUsername);
         musicSyncActive = false;
         musicSyncRoom = "";
         musicSyncLeader = "";
@@ -4450,6 +4964,7 @@ if (musicInviteAcceptButton) {
         musicSyncRoom = currentRoom;
         musicSyncLeader = invite.sender;
         outgoingMusicInvite = false;
+        musicSharedParticipants = new Set([invite.sender, currentUsername]);
         setSharedTheaterVisible(true);
         const track = {
             key: `${invite.video_id || ""}:${invite.playlist_id || ""}`,
@@ -4461,7 +4976,7 @@ if (musicInviteAcceptButton) {
                 `https://www.youtube.com/playlist?list=${encodeURIComponent(invite.playlist_id)}`,
         };
         currentMusicTrack = track;
-        currentMusicIndex = musicPlaylist.findIndex((item) => item.key === track.key);
+        currentMusicIndex = addMusicTrackToQueue(track);
         renderMusicPlaylist();
         updateMusicShareControls();
         loadMusicInPlayer(track, {
@@ -4484,6 +4999,7 @@ if (musicInviteDeclineButton) {
 }
 
 window.setInterval(() => {
+    updateMusicProgress();
     if (!youtubePlayerReady || !youtubePlayer) return;
     const now = Date.now();
     const position = youtubePlayer.getCurrentTime() || 0;
@@ -4530,6 +5046,13 @@ function removeMusicTrack(index) {
 
 function loadYouTubePlaylist(username) {
     musicPlaylist = [];
+    musicLibrary = [{ id: "default", name: "Danh sách của tôi", tracks: [] }];
+    activeMusicPlaylistId = "default";
+    musicFavorites = [];
+    musicHistory = [];
+    musicShuffle = false;
+    musicRepeatMode = "off";
+    musicLibraryView = "playlist";
     currentMusicIndex = -1;
     currentMusicTrack = null;
     if (musicYouTubeFrame) {
@@ -4545,20 +5068,153 @@ function loadYouTubePlaylist(username) {
         musicFeedback.classList.remove("error");
     }
     try {
-        const stored = JSON.parse(localStorage.getItem(musicStorageKey(username)) || "[]");
-        if (!Array.isArray(stored)) throw new TypeError("Danh sách nhạc đã lưu không hợp lệ.");
-        for (const entry of stored.slice(0, 50)) {
-            if (!entry || typeof entry.sourceUrl !== "string" || typeof entry.name !== "string") continue;
-            const parsed = parseYouTubeLink(entry.sourceUrl);
-            if (parsed) musicPlaylist.push({ ...parsed, name: entry.name, sourceUrl: entry.sourceUrl });
+        const storedText = localStorage.getItem(musicStorageKey(username)) ||
+            localStorage.getItem(legacyMusicStorageKey(username)) || "[]";
+        const stored = JSON.parse(storedText);
+        if (Array.isArray(stored)) {
+            musicLibrary[0].tracks = normalizeMusicTracks(stored);
+        } else if (stored && typeof stored === "object") {
+            const playlists = Array.isArray(stored.playlists) ? stored.playlists : [];
+            musicLibrary = playlists.slice(0, 30).flatMap((playlist, index) => {
+                if (!playlist || typeof playlist.name !== "string") return [];
+                return [{
+                    id: typeof playlist.id === "string" ? playlist.id : `playlist-${index}`,
+                    name: playlist.name.slice(0, 40),
+                    tracks: normalizeMusicTracks(playlist.tracks),
+                }];
+            });
+            if (!musicLibrary.length) musicLibrary = [{ id: "default", name: "Danh sách của tôi", tracks: [] }];
+            activeMusicPlaylistId = musicLibrary.some((playlist) => playlist.id === stored.activePlaylistId) ?
+                stored.activePlaylistId : musicLibrary[0].id;
+            musicFavorites = normalizeMusicTracks(stored.favorites);
+            musicHistory = normalizeMusicHistory(stored.history);
+            musicShuffle = stored.shuffle === true;
+            musicRepeatMode = ["off", "all", "one"].includes(stored.repeatMode) ? stored.repeatMode : "off";
         }
+        getActiveMusicPlaylist();
     } catch (err) {
         console.error("Lỗi tải playlist YouTube:", err);
     }
+    if (musicMiniPlayer) musicMiniPlayer.classList.add("hidden");
+    musicMiniVisible = false;
     renderMusicPlaylist();
     updateMusicTransportControls();
     updateMusicShareControls();
 }
+
+musicLibrarySelect?.addEventListener("change", () => {
+    const activeKey = currentMusicTrack?.key;
+    activeMusicPlaylistId = musicLibrarySelect.value;
+    getActiveMusicPlaylist();
+    currentMusicIndex = activeKey ? musicPlaylist.findIndex((track) => track.key === activeKey) : -1;
+    musicLibraryView = "playlist";
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+});
+
+musicCreatePlaylistForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const name = musicNewPlaylistName?.value.trim();
+    if (!name) return;
+    if (musicLibrary.length >= 30) {
+        showToast("Thư viện đã đạt giới hạn 30 playlist.", "error");
+        return;
+    }
+    const playlist = {
+        id: `playlist-${crypto.randomUUID()}`,
+        name: name.slice(0, 40),
+        tracks: [],
+    };
+    musicLibrary.push(playlist);
+    activeMusicPlaylistId = playlist.id;
+    musicLibraryView = "playlist";
+    if (musicNewPlaylistName) musicNewPlaylistName.value = "";
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+});
+
+document.querySelectorAll("[data-music-library-view]").forEach((button) => {
+    button.addEventListener("click", () => {
+        musicLibraryView = button.dataset.musicLibraryView || "playlist";
+        renderMusicPlaylist();
+    });
+});
+
+musicShuffleButton?.addEventListener("click", () => {
+    musicShuffle = !musicShuffle;
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+});
+
+musicRepeatButton?.addEventListener("click", () => {
+    musicRepeatMode = musicRepeatMode === "off" ? "all" :
+        musicRepeatMode === "all" ? "one" : "off";
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+});
+
+musicToggleButton?.addEventListener("click", toggleMusicPlayback);
+musicMiniToggleButton?.addEventListener("click", toggleMusicPlayback);
+musicMiniPreviousButton?.addEventListener("click", () => {
+    if (currentMusicIndex > 0) playMusicTrack(currentMusicIndex - 1);
+});
+musicMiniNextButton?.addEventListener("click", () => playNextMusicTrack(false));
+musicMiniExpandButton?.addEventListener("click", () => {
+    setMusicMiniVisible(false);
+    musicModal?.classList.remove("hidden");
+    if (!musicSyncActive) placeMusicPlayerFrame();
+});
+musicMiniCloseButton?.addEventListener("click", () => {
+    musicStopButton?.click();
+    setMusicMiniVisible(false);
+});
+musicMinimizeButton?.addEventListener("click", () => setMusicMiniVisible(true));
+
+for (const range of [musicProgressRange, musicMiniProgress]) {
+    range?.addEventListener("input", () => {
+        musicSeeking = true;
+        const duration = youtubePlayerReady && youtubePlayer ? youtubePlayer.getDuration() || 0 : 0;
+        const preview = (Number(range.value) / 1000) * duration;
+        if (musicCurrentTime) musicCurrentTime.textContent = formatMusicTime(preview);
+    });
+    range?.addEventListener("change", () => {
+        seekMusicToRange(range);
+        musicSeeking = false;
+        updateMusicProgress();
+    });
+}
+
+document.addEventListener("keydown", (event) => {
+    if (!currentMusicTrack || (!musicSyncActive && !musicMiniVisible &&
+        musicModal?.classList.contains("hidden"))) return;
+    const target = event.target;
+    if (target instanceof HTMLElement && (
+        target.isContentEditable ||
+        ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(target.tagName)
+    )) return;
+    if (event.code === "Space") {
+        event.preventDefault();
+        toggleMusicPlayback();
+    } else if (event.ctrlKey && event.key === "ArrowLeft") {
+        event.preventDefault();
+        if (currentMusicIndex > 0) playMusicTrack(currentMusicIndex - 1);
+    } else if (event.ctrlKey && event.key === "ArrowRight") {
+        event.preventDefault();
+        playNextMusicTrack(false);
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        if (youtubePlayerReady && youtubePlayer) {
+            const delta = event.key === "ArrowLeft" ? -5 : 5;
+            const duration = youtubePlayer.getDuration() || 0;
+            const position = Math.max(0, Math.min(duration, youtubePlayer.getCurrentTime() + delta));
+            youtubePlayer.seekTo(position, true);
+            if (musicSyncActive) sendMusicState();
+        }
+    }
+});
 
 if (musicLinkForm) {
     musicLinkForm.addEventListener("submit", (e) => {
@@ -4571,11 +5227,61 @@ if (musicLinkForm) {
             return;
         }
         const trackName = name || parsed.defaultName;
-        musicPlaylist.unshift({ ...parsed, name: trackName, sourceUrl: url });
-        saveYouTubePlaylist();
+        const index = addMusicTrackToQueue({ ...parsed, name: trackName, sourceUrl: url }, { prepend: true });
+        if (index < 0) return;
+        musicLibraryView = "playlist";
+        renderMusicPlaylist();
         musicLinkInput.value = "";
         musicLinkName.value = "";
-        playMusicTrack(0);
+        playMusicTrack(index);
+    });
+}
+
+if (musicSearchForm) {
+    musicSearchForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const query = musicSearchInput?.value.trim() || "";
+        if (query.length < 2) {
+            if (musicSearchStatus) {
+                musicSearchStatus.textContent = "Nhập ít nhất 2 ký tự để tìm kiếm.";
+                musicSearchStatus.classList.add("error");
+            }
+            return;
+        }
+
+        if (musicSearchSubmit) musicSearchSubmit.disabled = true;
+        if (musicSearchStatus) {
+            musicSearchStatus.textContent = "Đang tìm video trên YouTube...";
+            musicSearchStatus.classList.remove("error");
+        }
+        try {
+            const result = await apiFetch(`/youtube/search?query=${encodeURIComponent(query)}`);
+            renderMusicSearchResults(Array.isArray(result.items) ? result.items : []);
+            if (musicSearchStatus) {
+                musicSearchStatus.textContent = result.items?.length ?
+                    `Tìm thấy ${result.items.length} video. Chọn Phát hoặc thêm vào danh sách.` :
+                    "Không tìm thấy video phù hợp.";
+            }
+        } catch (error) {
+            if (musicSearchStatus) {
+                musicSearchStatus.replaceChildren();
+                musicSearchStatus.append(document.createTextNode(
+                    error.message || "Không thể tìm video YouTube.",
+                ));
+                musicSearchStatus.classList.add("error");
+                if (error.message?.includes("YOUTUBE_API_KEY")) {
+                    const fallbackLink = document.createElement("a");
+                    fallbackLink.href = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+                    fallbackLink.target = "_blank";
+                    fallbackLink.rel = "noopener noreferrer";
+                    fallbackLink.textContent = " Mở kết quả trên YouTube";
+                    musicSearchStatus.append(fallbackLink);
+                }
+            }
+            if (musicSearchResults) musicSearchResults.replaceChildren();
+        } finally {
+            if (musicSearchSubmit) musicSearchSubmit.disabled = false;
+        }
     });
 }
 
@@ -4587,7 +5293,7 @@ if (musicPreviousButton) {
 
 if (musicNextButton) {
     musicNextButton.addEventListener("click", () => {
-        if (currentMusicIndex < musicPlaylist.length - 1) playMusicTrack(currentMusicIndex + 1);
+    playNextMusicTrack(false);
     });
 }
 
@@ -4605,6 +5311,11 @@ if (musicStopButton) {
         if (musicOpenSource) musicOpenSource.classList.add("hidden");
         if (musicTrackName) musicTrackName.textContent = "Chưa chọn bài hát";
         if (musicPlaybackStatus) musicPlaybackStatus.textContent = "Đã dừng phát nhạc.";
+        if (musicMiniStatus) musicMiniStatus.textContent = "Đã dừng phát nhạc.";
+        if (musicProgressRange) musicProgressRange.value = "0";
+        if (musicMiniProgress) musicMiniProgress.value = "0";
+        if (musicCurrentTime) musicCurrentTime.textContent = "0:00";
+        if (musicDuration) musicDuration.textContent = "0:00";
         renderMusicPlaylist();
         updateMusicTransportControls();
         updateMusicShareControls();
@@ -4614,20 +5325,36 @@ if (musicStopButton) {
 const openMusicBtn = document.getElementById("music-open-btn");
 if (openMusicBtn) {
     openMusicBtn.addEventListener("click", () => {
+        musicMiniVisible = false;
+        musicMiniPlayer?.classList.add("hidden");
         if (musicModal) musicModal.classList.remove("hidden");
+        if (!musicSyncActive) placeMusicPlayerFrame();
     });
 }
 
 const closeMusicBtn = document.getElementById("music-close-btn");
 if (closeMusicBtn) {
     closeMusicBtn.addEventListener("click", () => {
-        if (musicModal) musicModal.classList.add("hidden");
+        if (musicSyncActive) {
+            musicModal?.classList.add("hidden");
+        } else if (currentMusicTrack) {
+            setMusicMiniVisible(true);
+        } else {
+            musicModal?.classList.add("hidden");
+        }
     });
 }
 
 if (musicModal) {
     musicModal.addEventListener("click", (e) => {
-        if (e.target === musicModal) musicModal.classList.add("hidden");
+        if (e.target !== musicModal) return;
+        if (musicSyncActive) {
+            musicModal.classList.add("hidden");
+        } else if (currentMusicTrack) {
+            setMusicMiniVisible(true);
+        } else {
+            musicModal.classList.add("hidden");
+        }
     });
 }
 

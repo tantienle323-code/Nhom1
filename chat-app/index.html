@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Ứng dụng chat</title>
-    <link rel="stylesheet" href="style.css?v=20261108-shared-player-fix-v20">
+    <link rel="stylesheet" href="style.css?v=20261203-contacts-v25">
 </head>
 <body>
     <!-- Màn hình đăng nhập / đăng ký -->
@@ -146,6 +146,7 @@
                         <div>
                             <strong>Rạp xem chung</strong>
                             <span id="shared-theater-title">Đang chờ video...</span>
+                            <small id="shared-theater-participants" aria-live="polite">Chỉ bạn đang xem</small>
                         </div>
                     </div>
                     <div class="shared-theater-actions">
@@ -266,13 +267,13 @@
                 <button id="contacts-search-tab" type="button" role="tab" aria-selected="false">Tìm bạn</button>
             </div>
             <section id="friends-directory-view" class="contacts-view" role="tabpanel" aria-labelledby="contacts-directory-tab">
-                <h2 id="contacts-title">Danh bạ bạn bè</h2>
+                <h2 id="contacts-title">Danh bạ</h2>
                 <section class="friend-list-section">
                     <h3>Lời mời kết bạn</h3>
                     <div id="friend-requests-list" class="friend-items-list"></div>
                 </section>
                 <section class="friend-list-section">
-                    <h3>Bạn bè</h3>
+                    <h3>Bạn bè và người đã tìm</h3>
                     <div id="friends-list" class="friend-items-list"></div>
                 </section>
             </section>
@@ -421,6 +422,7 @@
 
     <div id="music-modal" class="modal-overlay hidden">
         <section class="music-modal-card" role="dialog" aria-modal="true" aria-labelledby="music-title">
+            <button id="music-minimize-btn" class="music-minimize-btn" type="button" aria-label="Thu nhỏ trình phát" title="Thu nhỏ">−</button>
             <button id="music-close-btn" class="world-close-btn" type="button" aria-label="Đóng trình phát">×</button>
             <div class="music-heading">
                 <span class="music-icon" aria-hidden="true">♫</span>
@@ -435,6 +437,15 @@
                 <input id="music-link-name" type="text" maxlength="100" placeholder="Tên gợi nhớ (không bắt buộc)">
                 <button class="music-add-button" type="submit">＋ Thêm vào danh sách</button>
             </form>
+            <section class="music-search" aria-labelledby="music-search-title">
+                <h3 id="music-search-title">Khám phá YouTube</h3>
+                <form id="music-search-form" class="music-search-form">
+                    <input id="music-search-input" type="search" minlength="2" maxlength="100" aria-label="Tìm video trên YouTube" placeholder="Tìm bài hát, video..." required>
+                    <button id="music-search-submit" type="submit">Tìm</button>
+                </form>
+                <p id="music-search-status" class="music-search-status" role="status">Tìm video YouTube rồi phát ngay hoặc thêm vào danh sách.</p>
+                <ul id="music-search-results" class="music-search-results" aria-label="Kết quả tìm kiếm YouTube"></ul>
+            </section>
             <p class="music-privacy-note">Mỗi thiết bị tự tải video trực tiếp từ YouTube; ứng dụng chỉ đồng bộ link và trạng thái phát, không truyền hình ảnh. Cả hai cần có Internet và một số video không cho phép phát nhúng.</p>
 
             <div class="music-embed-wrap">
@@ -451,10 +462,20 @@
                     <a id="music-open-source" class="music-open-source hidden" target="_blank" rel="noopener noreferrer">Mở trên YouTube</a>
                 </div>
             </div>
+            <div class="music-progress">
+                <input id="music-progress-range" type="range" min="0" max="1000" value="0" aria-label="Vị trí phát">
+                <div><span id="music-time-current">0:00</span><span id="music-time-duration">0:00</span></div>
+            </div>
             <div class="music-controls">
                 <button id="music-previous-btn" type="button" aria-label="Link trước" disabled>⏮ Link trước</button>
+                <button id="music-toggle-btn" type="button" aria-label="Phát hoặc tạm dừng" disabled>▶ Phát</button>
                 <button id="music-stop-btn" type="button" aria-label="Dừng nhạc" disabled>⏹ Dừng nhạc</button>
                 <button id="music-next-btn" type="button" aria-label="Link tiếp theo" disabled>Link tiếp theo ⏭</button>
+            </div>
+            <div class="music-playback-options">
+                <button id="music-shuffle-btn" type="button" aria-pressed="false">🔀 Trộn: tắt</button>
+                <button id="music-repeat-btn" type="button" aria-label="Chế độ lặp">🔁 Lặp: tắt</button>
+                <span>Phím tắt: Space phát/tạm dừng · ←/→ tua 5 giây · Ctrl+←/→ chuyển bài</span>
             </div>
             <div class="music-share-controls">
                 <button id="music-share-btn" type="button" disabled>👥 Mời nghe/xem chung</button>
@@ -462,11 +483,42 @@
                 <p id="music-share-status" role="status">Chọn một cuộc trò chuyện và phát YouTube để mở rạp xem chung cho mọi người.</p>
             </div>
             <a class="music-game-link" href="arcade.html" target="_blank" rel="noopener">🎮 Chơi game ở tab mới — giữ nhạc tiếp tục phát</a>
-            <div class="music-playlist-heading"><h3>Danh sách phát</h3><span id="music-track-count">0 bài</span></div>
+            <section class="music-library" aria-label="Thư viện nhạc">
+                <div class="music-playlist-heading"><h3>Thư viện của bạn</h3><span id="music-track-count">0 bài</span></div>
+                <div class="music-library-tools">
+                    <label for="music-playlist-select">Playlist</label>
+                    <select id="music-playlist-select" aria-label="Chọn playlist"></select>
+                    <form id="music-create-playlist-form">
+                        <input id="music-new-playlist-name" type="text" maxlength="40" placeholder="Tên playlist mới" aria-label="Tên playlist mới" required>
+                        <button type="submit">＋ Tạo</button>
+                    </form>
+                </div>
+                <div class="music-library-tabs" role="group" aria-label="Nội dung thư viện">
+                    <button class="active" type="button" data-music-library-view="playlist" aria-pressed="true">Hàng đợi</button>
+                    <button type="button" data-music-library-view="favorites" aria-pressed="false">♥ Yêu thích</button>
+                    <button type="button" data-music-library-view="history" aria-pressed="false">◷ Lịch sử</button>
+                </div>
+            </section>
             <ul id="music-playlist" class="music-playlist" aria-label="Danh sách phát"></ul>
             <p id="music-feedback" class="music-feedback" role="status"></p>
         </section>
     </div>
+
+    <aside id="music-mini-player" class="music-mini-player hidden" aria-label="Mini player">
+        <div id="music-mini-screen" class="music-mini-screen"></div>
+        <div class="music-mini-controls">
+            <div class="music-mini-track">
+                <strong id="music-mini-title">Chưa phát nhạc</strong>
+                <small id="music-mini-status">Mở trình phát để chọn video</small>
+            </div>
+            <button id="music-mini-previous-btn" type="button" aria-label="Bài trước" title="Bài trước">⏮</button>
+            <button id="music-mini-toggle-btn" type="button" aria-label="Phát hoặc tạm dừng" title="Phát hoặc tạm dừng">▶</button>
+            <button id="music-mini-next-btn" type="button" aria-label="Bài tiếp" title="Bài tiếp">⏭</button>
+            <button id="music-mini-expand-btn" type="button" aria-label="Mở trình phát" title="Mở trình phát">⤢</button>
+            <button id="music-mini-close-btn" type="button" aria-label="Đóng mini player" title="Đóng mini player">×</button>
+        </div>
+        <input id="music-mini-progress" type="range" min="0" max="1000" value="0" aria-label="Vị trí phát">
+    </aside>
 
     <aside id="music-invite-banner" class="music-invite-banner hidden" role="dialog" aria-labelledby="music-invite-title">
         <div>
@@ -559,6 +611,6 @@
             </div>
         </section>
     </aside>
-    <script src="app.js?v=20261108-shared-player-fix-v20"></script>
+    <script src="app.js?v=20261203-contacts-v26"></script>
 </body>
 </html>

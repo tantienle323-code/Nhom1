@@ -1,4 +1,6 @@
 import asyncio
+import io
+import json
 import sys
 import tempfile
 import unittest
@@ -92,12 +94,55 @@ class ChatUpgradeTests(unittest.IsolatedAsyncioTestCase):
                 self.projection = projection
                 return {"username": "bob", "phone": "+84912345678", "bio": "Hello"}
 
+        class ChatStates:
+            async def update_one(self, query, update, upsert):
+                self.query = query
+                self.update = update
+                self.upsert = upsert
+
         users = Users()
-        with patch.object(main, "user_collection", users):
+        chat_states = ChatStates()
+        with (
+            patch.object(main, "user_collection", users),
+            patch.object(main, "chat_state_collection", chat_states),
+        ):
             result = await main.search_friend_by_phone("+84 912 345 678", "alice")
         self.assertEqual(result["username"], "bob")
         self.assertNotIn("phone", result)
         self.assertEqual(users.query, {"phone": "+84912345678"})
+        self.assertEqual(chat_states.query, {"_id": "alice"})
+        self.assertEqual(chat_states.update, {"$addToSet": {"contacts": "bob"}})
+        self.assertTrue(chat_states.upsert)
+
+    async def test_contacts_returns_saved_users_in_saved_order(self):
+        class ChatStates:
+            async def find_one(self, query):
+                self.query = query
+                return {"contacts": ["carol", "bob", "carol"]}
+
+        class Cursor:
+            async def to_list(self, length):
+                return [
+                    {"username": "bob", "bio": "B"},
+                    {"username": "carol", "bio": "C"},
+                ]
+
+        class Users:
+            def find(self, query, projection):
+                self.query = query
+                return Cursor()
+
+        chat_states = ChatStates()
+        users = Users()
+        with (
+            patch.object(main, "chat_state_collection", chat_states),
+            patch.object(main, "user_collection", users),
+        ):
+            result = await main.get_contacts("alice")
+
+        self.assertEqual(chat_states.query, {"_id": "alice"})
+        self.assertEqual(users.query, {"username": {"$in": ["carol", "bob"]}})
+        self.assertEqual([contact["username"] for contact in result], ["carol", "bob"])
 
     async def test_friend_search_does_not_find_self(self):
         class Users:
@@ -155,6 +200,38 @@ class ChatUpgradeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests.inserted["sender"], "alice")
         self.assertEqual(requests.inserted["recipient"], "bob")
         self.assertEqual(requests.inserted["status"], "pending")
+
+    async def test_youtube_search_requires_server_api_key(self):
+        with patch.object(main, "YOUTUBE_API_KEY", ""):
+            with self.assertRaises(HTTPException) as error:
+                await main.search_youtube_videos("lofi", "alice")
+        self.assertEqual(error.exception.status_code, 503)
+
+    async def test_youtube_search_returns_safe_video_results(self):
+        response_data = {
+            "items": [
+                {
+                    "id": {"videoId": "abcdefghijk"},
+                    "snippet": {
+                        "title": "Lo-fi mix",
+                        "channelTitle": "Music channel",
+                        "thumbnails": {"medium": {"url": "https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg"}},
+                    },
+                },
+                {"id": {"videoId": "invalid"}, "snippet": {"title": "Ignore"}},
+            ],
+        }
+        with (
+            patch.object(main, "YOUTUBE_API_KEY", "server-only-key"),
+            patch.object(main.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(response_data).encode())) as open_url,
+        ):
+            result = await main.search_youtube_videos("  lofi  ", "alice")
+
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["video_id"], "abcdefghijk")
+        self.assertEqual(result["items"][0]["title"], "Lo-fi mix")
+        self.assertIn("key=server-only-key", open_url.call_args.args[0].full_url)
+        self.assertIn("q=lofi", open_url.call_args.args[0].full_url)
 
     async def test_shared_content_is_member_scoped_and_extracts_images_and_links(self):
         class Cursor:

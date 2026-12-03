@@ -10,6 +10,9 @@ import re
 import secrets
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime as DateTime, time as datetime_time, timedelta, timezone
@@ -44,6 +47,7 @@ logger = logging.getLogger(__name__)
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "").strip()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 AUTH_SECRET = os.getenv("AUTH_SECRET", "")
+YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "").strip()
 TOKEN_TTL_SECONDS = 12 * 60 * 60
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "chat-app"
 UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
@@ -796,6 +800,76 @@ async def health():
     return {"status": "ok"}
 
 
+def fetch_youtube_search_results(query: str) -> list[dict[str, str]]:
+    params = urllib.parse.urlencode({
+        "key": YOUTUBE_API_KEY,
+        "part": "snippet",
+        "type": "video",
+        "maxResults": 10,
+        "safeSearch": "moderate",
+        "q": query,
+    })
+    request = urllib.request.Request(
+        f"https://www.googleapis.com/youtube/v3/search?{params}",
+        headers={"Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        logger.warning("YouTube search API returned HTTP %s.", exc.code)
+        raise HTTPException(status_code=502, detail="YouTube hiện không thể tìm kiếm video.") from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        logger.warning("YouTube search request failed (%s).", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Không thể kết nối dịch vụ tìm kiếm YouTube.") from exc
+
+    results = []
+    if not isinstance(payload, dict) or not isinstance(payload.get("items", []), list):
+        raise HTTPException(status_code=502, detail="YouTube trả về kết quả tìm kiếm không hợp lệ.")
+    for item in payload.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id", {})
+        snippet = item.get("snippet", {})
+        if not isinstance(item_id, dict) or not isinstance(snippet, dict):
+            continue
+        video_id = item_id.get("videoId", "")
+        if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            continue
+        thumbnails = snippet.get("thumbnails", {})
+        thumbnail = ""
+        if isinstance(thumbnails, dict):
+            for name in ("medium", "default", "high"):
+                image = thumbnails.get(name)
+                image_url = image.get("url") if isinstance(image, dict) else ""
+                if isinstance(image_url, str) and image_url.startswith("https://i.ytimg.com/"):
+                    thumbnail = image_url
+                    break
+        results.append({
+            "video_id": video_id,
+            "title": str(snippet.get("title", "YouTube video"))[:200],
+            "channel": str(snippet.get("channelTitle", ""))[:100],
+            "thumbnail_url": thumbnail,
+        })
+    return results
+
+
+@app.get("/api/youtube/search")
+async def search_youtube_videos(
+    query: Annotated[str, Query(min_length=2, max_length=100)],
+    _: Annotated[str, Depends(get_current_username)],
+):
+    if not YOUTUBE_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Tìm kiếm YouTube chưa được bật. Hãy cấu hình YOUTUBE_API_KEY trên máy chủ.",
+        )
+    query = query.strip()
+    if len(query) < 2:
+        raise HTTPException(status_code=422, detail="Nhập ít nhất 2 ký tự để tìm kiếm.")
+    return {"items": await asyncio.to_thread(fetch_youtube_search_results, query)}
+
+
 @app.post("/api/register")
 async def register(data: RegisterSchema):
     if ADMIN_USERNAME and hmac.compare_digest(data.username, ADMIN_USERNAME):
@@ -1433,8 +1507,33 @@ async def search_friend_by_phone(
         raise HTTPException(status_code=503, detail="Không thể tìm tài khoản.") from exc
     if not user or user["username"] == username:
         raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản với số điện thoại này.")
+    try:
+        await chat_state_collection.update_one(
+            {"_id": username},
+            {"$addToSet": {"contacts": user["username"]}},
+            upsert=True,
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể lưu liên hệ.") from exc
     user.pop("phone", None)
     return user
+
+
+@app.get("/api/contacts")
+async def get_contacts(username: Annotated[str, Depends(get_current_username)]):
+    try:
+        preferences = await chat_state_collection.find_one({"_id": username}) or {}
+        contact_usernames = list(dict.fromkeys(preferences.get("contacts", [])))
+        if not contact_usernames:
+            return []
+        users = await user_collection.find(
+            {"username": {"$in": contact_usernames}},
+            {"username": 1, "avatar_url": 1, "bio": 1, "_id": 0},
+        ).to_list(length=5000)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải danh bạ.") from exc
+    users_by_name = {user["username"]: user for user in users}
+    return [users_by_name[name] for name in contact_usernames if name in users_by_name]
 
 
 @app.post("/api/friend-requests", status_code=201)
