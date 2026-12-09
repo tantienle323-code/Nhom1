@@ -4,7 +4,14 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Ứng dụng chat</title>
-    <link rel="stylesheet" href="style.css?v=20261203-contacts-v25">
+    <script>
+        // Áp dụng giao diện sáng/tối đã lưu trước khi CSS vẽ, tránh nhấp nháy.
+        try {
+            document.documentElement.dataset.theme =
+                localStorage.getItem("chat_theme") === "light" ? "light" : "dark";
+        } catch { document.documentElement.dataset.theme = "dark"; }
+    </script>
+    <link rel="stylesheet" href="style.css?v=20261209-upgrade-v26">
 </head>
 <body>
     <!-- Màn hình đăng nhập / đăng ký -->
@@ -72,6 +79,7 @@
             <button id="rail-create-group-btn" class="app-rail-button" type="button" aria-label="Tìm và kết bạn bằng số điện thoại" title="Tìm bạn">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3.5 19v-1a5.5 5.5 0 0 1 11 0v1M18 8v6M15 11h6"/></svg>
             </button>
+            <button id="theme-toggle-btn" class="app-rail-button" type="button" aria-label="Chuyển giao diện sáng hoặc tối" title="Giao diện sáng/tối">☀️</button>
             <button id="rail-settings-btn" class="app-rail-button app-rail-settings" type="button" aria-label="Cài đặt tài khoản" title="Cài đặt tài khoản">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1 1.4 1.1-1.5 2.6-1.7-.7a8 8 0 0 1-1.5.9l-.3 1.8h-3l-.3-1.8a8 8 0 0 1-1.5-.9l-1.7.7-1.5-2.6 1.4-1.1a7 7 0 0 1 0-1.8l-1.4-1.1 1.5-2.6 1.7.7a8 8 0 0 1 1.5-.9l.3-1.8h3l.3 1.8a8 8 0 0 1 1.5.9l1.7-.7 1.5 2.6-1.4 1.1a7 7 0 0 1 0 1.7Z"/></svg>
             </button>
@@ -158,6 +166,11 @@
                 </header>
                 <div id="shared-theater-screen" class="shared-theater-screen"></div>
             </section>
+            <div id="pinned-messages-bar" class="pinned-messages-bar hidden" role="button" tabindex="0" aria-label="Xem tin nhắn đã ghim">
+                <span class="pinned-messages-icon" aria-hidden="true">📌</span>
+                <span class="pinned-messages-text"><strong>Tin đã ghim</strong><small id="pinned-messages-preview"></small></span>
+            </div>
+            <button id="load-older-btn" class="load-older-btn hidden" type="button">↑ Tải tin nhắn cũ hơn</button>
             <div class="tg-messages-container" id="messages-container">
                 <section class="chat-welcome" aria-labelledby="chat-welcome-title">
                     <div class="welcome-visual" aria-hidden="true">
@@ -191,6 +204,7 @@
                 </section>
             </div>
 
+            <div id="typing-indicator" class="typing-indicator hidden" aria-live="polite"></div>
             <div class="tg-chat-footer">
                 <div id="reply-composer-preview" class="reply-composer-preview hidden">
                     <div><strong id="reply-composer-sender"></strong><p id="reply-composer-text"></p></div>
@@ -611,6 +625,6 @@
             </div>
         </section>
     </aside>
-    <script src="app.js?v=20261203-contacts-v26"></script>
+    <script src="app.js?v=20261209-upgrade-v27"></script>
 </body>
 </html>

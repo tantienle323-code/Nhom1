@@ -2,6 +2,8 @@ const API_BASE = window.CHAT_API_URL || location.origin;
 const WS_BASE = window.CHAT_WS_URL || `${API_BASE.startsWith("https:") ? "wss" : "ws"}://${new URL(API_BASE).host}/ws`;
 const API_URL = `${API_BASE}/api`;
 const TOKEN_KEY = "chat_access_token";
+const REFRESH_TOKEN_KEY = "chat_refresh_token";
+const THEME_KEY = "chat_theme";
 const DEFAULT_AVATAR = "https://via.placeholder.com/44";
 
 function showToast(message, type = "info") {
@@ -42,6 +44,14 @@ let sharedPetRefreshTimer = null;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
 let reconnectingRoom = "";
+let heartbeatTimer = null;
+let refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY) || "";
+let refreshPromise = null;
+const typingUsers = new Map();
+let typingStopTimer = null;
+let lastTypingSentAt = 0;
+let oldestLoadedMessageId = "";
+let hasMoreHistory = false;
 let pendingReply = null;
 let selectedMemoryMessageId = null;
 let perspectiveTopics = [];
@@ -302,6 +312,36 @@ function formatApiError(detail) {
     return "Yêu cầu không thành công.";
 }
 
+async function refreshAccessToken() {
+    if (!refreshToken) return false;
+    if (!refreshPromise) {
+        refreshPromise = (async () => {
+            try {
+                const response = await fetch(`${API_URL}/auth/refresh`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ refresh_token: refreshToken }),
+                });
+                if (!response.ok) return false;
+                const data = await response.json().catch(() => ({}));
+                if (!data.access_token) return false;
+                accessToken = data.access_token;
+                localStorage.setItem(TOKEN_KEY, accessToken);
+                if (data.refresh_token) {
+                    refreshToken = data.refresh_token;
+                    localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+                }
+                return true;
+            } catch {
+                return false;
+            } finally {
+                refreshPromise = null;
+            }
+        })();
+    }
+    return refreshPromise;
+}
+
 async function apiFetch(path, options = {}) {
     const headers = new Headers(options.headers || {});
     if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
@@ -311,7 +351,11 @@ async function apiFetch(path, options = {}) {
 
     const response = await fetch(`${API_URL}${path}`, { ...options, headers });
     const data = await response.json().catch(() => ({}));
-    if (response.status === 401 && accessToken) {
+    if (response.status === 401 && accessToken && !options.__retriedAfterRefresh) {
+        // Access token hết hạn: thử làm mới bằng refresh token trước khi đăng xuất.
+        if (await refreshAccessToken()) {
+            return apiFetch(path, { ...options, __retriedAfterRefresh: true });
+        }
         signOut(false);
     }
     if (!response.ok) throw new Error(formatApiError(data.detail));
@@ -353,10 +397,14 @@ function setAvatarImage(element, value) {
     }
 }
 
-function setAuthenticated(username, token, isAdmin) {
+function setAuthenticated(username, token, isAdmin, newRefreshToken = "") {
     currentUsername = username;
     accessToken = token;
     localStorage.setItem(TOKEN_KEY, token);
+    if (newRefreshToken) {
+        refreshToken = newRefreshToken;
+        localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+    }
     apiFetch(`/profile/${encodeURIComponent(username)}`)
         .then((profile) => setAvatarImage(appRailAvatar, profile.avatar_url))
         .catch((error) => console.error("Không thể tải ảnh đại diện:", error));
@@ -424,6 +472,11 @@ function signOut(reload = true) {
     if (perspectiveOpenButton) perspectiveOpenButton.disabled = true;
     if (groupsList) groupsList.replaceChildren();
     localStorage.removeItem(TOKEN_KEY);
+    refreshToken = "";
+    localStorage.removeItem(REFRESH_TOKEN_KEY);
+    stopHeartbeat();
+    typingUsers.clear();
+    renderTypingIndicator();
     if (socket) {
         const oldSocket = socket;
         socket = null;
@@ -502,7 +555,7 @@ if (authForm) {
                 method: "POST",
                 body: JSON.stringify({ username, password }),
             });
-            setAuthenticated(result.username, result.access_token, result.is_admin);
+            setAuthenticated(result.username, result.access_token, result.is_admin, result.refresh_token);
             passwordInput.value = "";
         } catch (error) {
             alert(error.message || "Không thể kết nối Backend.");
@@ -1514,11 +1567,35 @@ document.getElementById("rail-files-btn")?.addEventListener("click", () => {
 });
 document.getElementById("rail-create-group-btn")?.addEventListener("click", () => openContactsModal("search"));
 document.getElementById("rail-settings-btn")?.addEventListener("click", () => myProfileBtn?.click());
+const themeToggleBtn = document.getElementById("theme-toggle-btn");
+function syncThemeToggle() {
+    if (themeToggleBtn) {
+        themeToggleBtn.textContent = document.documentElement.dataset.theme === "light" ? "🌙" : "☀️";
+    }
+}
+syncThemeToggle();
+themeToggleBtn?.addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem(THEME_KEY, next); } catch { /* bỏ qua nếu storage bị chặn */ }
+    syncThemeToggle();
+});
+
+const HISTORY_PAGE_SIZE = 50;
+const loadOlderBtn = document.getElementById("load-older-btn");
+
+function updateLoadOlderButton() {
+    if (loadOlderBtn) loadOlderBtn.classList.toggle("hidden", !hasMoreHistory);
+}
 
 async function loadHistory(room) {
     if (!messagesContainer) return;
     messagesContainer.replaceChildren();
-    const history = await apiFetch(`/messages/${encodeURIComponent(room)}`);
+    oldestLoadedMessageId = "";
+    hasMoreHistory = false;
+    updateLoadOlderButton();
+    updatePinnedBar(null);
+    const history = await apiFetch(`/messages/${encodeURIComponent(room)}?limit=${HISTORY_PAGE_SIZE}`);
     if (currentRoom !== room) return;
     if (!history.length) {
         showEmptyConversation(
@@ -1528,8 +1605,63 @@ async function loadHistory(room) {
         );
     } else {
         for (const message of history) renderMessage(message);
+        oldestLoadedMessageId = history[0]._id || "";
+        hasMoreHistory = history.length >= HISTORY_PAGE_SIZE;
     }
+    updateLoadOlderButton();
+    refreshPinnedBar(room);
     scrollToBottom();
+}
+
+async function loadOlderMessages() {
+    if (!currentRoom || !oldestLoadedMessageId || !hasMoreHistory || !messagesContainer) return;
+    const room = currentRoom;
+    const before = oldestLoadedMessageId;
+    const previousHeight = messagesContainer.scrollHeight;
+    const older = await apiFetch(
+        `/messages/${encodeURIComponent(room)}?limit=${HISTORY_PAGE_SIZE}&before=${encodeURIComponent(before)}`,
+    );
+    if (room !== currentRoom || !older.length) {
+        hasMoreHistory = false;
+        updateLoadOlderButton();
+        return;
+    }
+    // Render tạm vào fragment rồi chèn lên đầu để giữ thứ tự thời gian.
+    const anchor = messagesContainer.firstChild;
+    const rendered = [];
+    for (const message of older) {
+        const beforeCount = messagesContainer.childElementCount;
+        renderMessage(message);
+        const node = messagesContainer.lastElementChild;
+        if (node && messagesContainer.childElementCount > beforeCount) rendered.push(node);
+    }
+    for (let i = rendered.length - 1; i >= 0; i -= 1) {
+        messagesContainer.insertBefore(rendered[i], anchor);
+    }
+    oldestLoadedMessageId = older[0]._id || before;
+    hasMoreHistory = older.length >= HISTORY_PAGE_SIZE;
+    updateLoadOlderButton();
+    messagesContainer.scrollTop += messagesContainer.scrollHeight - previousHeight;
+}
+
+if (loadOlderBtn) loadOlderBtn.addEventListener("click", () => {
+    loadOlderMessages().catch((error) => console.error("Không thể tải tin cũ hơn:", error));
+});
+
+if (pinnedBar) {
+    const goToPinned = () => {
+        if (!latestPinnedMessage?._id) return;
+        const target = document.getElementById(`msg-${latestPinnedMessage._id}`);
+        if (target) {
+            target.scrollIntoView({ behavior: "smooth", block: "center" });
+            target.classList.add("message-reply-target");
+            setTimeout(() => target.classList.remove("message-reply-target"), 1400);
+        }
+    };
+    pinnedBar.addEventListener("click", goToPinned);
+    pinnedBar.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); goToPinned(); }
+    });
 }
 
 async function markChatRead(room) {
@@ -1547,6 +1679,119 @@ async function markChatRead(room) {
     }
 }
 
+function startHeartbeat(activeSocket) {
+    stopHeartbeat();
+    heartbeatTimer = setInterval(() => {
+        if (socket === activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+            try { activeSocket.send(JSON.stringify({ type: "ping" })); } catch { /* onclose sẽ xử lý */ }
+        }
+    }, 25000);
+}
+
+function stopHeartbeat() {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+}
+
+const typingIndicator = document.getElementById("typing-indicator");
+
+function renderTypingIndicator() {
+    if (!typingIndicator) return;
+    const names = [...typingUsers.keys()];
+    if (!names.length) {
+        typingIndicator.classList.add("hidden");
+        typingIndicator.textContent = "";
+        return;
+    }
+    typingIndicator.textContent = names.length === 1
+        ? `${names[0]} đang nhập…`
+        : `${names.slice(0, 2).join(", ")}${names.length > 2 ? ` và ${names.length - 2} người khác` : ""} đang nhập…`;
+    typingIndicator.classList.remove("hidden");
+}
+
+function noteTyping(username, isTyping) {
+    if (!username || username === currentUsername) return;
+    if (isTyping) {
+        typingUsers.set(username, Date.now() + 4000);
+    } else {
+        typingUsers.delete(username);
+    }
+    renderTypingIndicator();
+}
+
+setInterval(() => {
+    const now = Date.now();
+    let changed = false;
+    for (const [name, expires] of typingUsers) {
+        if (expires <= now) { typingUsers.delete(name); changed = true; }
+    }
+    if (changed) renderTypingIndicator();
+}, 1000);
+
+function sendTyping(isTyping) {
+    if (!socket || socket.readyState !== WebSocket.OPEN || !currentRoom) return;
+    const now = Date.now();
+    if (isTyping && now - lastTypingSentAt < 2500) return;
+    lastTypingSentAt = now;
+    try { socket.send(JSON.stringify({ type: "typing", is_typing: isTyping })); } catch { /* bỏ qua */ }
+}
+
+function noteComposerTyping() {
+    sendTyping(true);
+    if (typingStopTimer) clearTimeout(typingStopTimer);
+    typingStopTimer = setTimeout(() => sendTyping(false), 3000);
+}
+
+function stopComposerTyping() {
+    if (typingStopTimer) clearTimeout(typingStopTimer);
+    typingStopTimer = null;
+    lastTypingSentAt = 0;
+    sendTyping(false);
+}
+
+const pinnedBar = document.getElementById("pinned-messages-bar");
+const pinnedPreview = document.getElementById("pinned-messages-preview");
+let latestPinnedMessage = null;
+
+function updatePinnedBar(message) {
+    if (!pinnedBar || !pinnedPreview) return;
+    if (!message) {
+        latestPinnedMessage = null;
+        pinnedBar.classList.add("hidden");
+        return;
+    }
+    latestPinnedMessage = message;
+    pinnedPreview.textContent = `${message.sender || ""}: ${String(message.content || "").slice(0, 90)}`;
+    pinnedBar.classList.remove("hidden");
+}
+
+async function refreshPinnedBar(room) {
+    try {
+        const pinned = await apiFetch(`/messages/${encodeURIComponent(room)}/pinned`);
+        if (room !== currentRoom) return;
+        updatePinnedBar(pinned.length ? pinned[pinned.length - 1] : null);
+    } catch (error) {
+        console.error("Không thể tải tin đã ghim:", error);
+    }
+}
+
+function applyPinUpdate(messageId, isPinned) {
+    const item = document.getElementById(`msg-${messageId}`);
+    if (item) {
+        item.classList.toggle("is-pinned", Boolean(isPinned));
+        item.querySelector(".message-pin-badge")?.remove();
+        if (isPinned) {
+            const badge = document.createElement("div");
+            badge.className = "message-pin-badge";
+            badge.textContent = "📌 Đã ghim";
+            item.prepend(badge);
+        }
+        const pinBtn = item.querySelector(".msg-pin-action");
+        if (pinBtn) pinBtn.textContent = isPinned ? "Bỏ ghim" : "📌 Ghim";
+    }
+    if (currentRoom) refreshPinnedBar(currentRoom);
+}
+
 function connectWebSocket(room, username) {
     const endpoint = `${WS_BASE}/${encodeURIComponent(room)}/${encodeURIComponent(username)}`;
     const activeSocket = new WebSocket(endpoint, [`bearer.${accessToken}`, "chat"]);
@@ -1556,6 +1801,7 @@ function connectWebSocket(room, username) {
         reconnectAttempts = 0;
         if (reconnectTimer) clearTimeout(reconnectTimer);
         reconnectTimer = null;
+        startHeartbeat(activeSocket);
         if (socket === activeSocket && headerStatus) {
             headerStatus.textContent = "đã kết nối";
             headerStatus.classList.remove("is-online");
@@ -1577,7 +1823,13 @@ function connectWebSocket(room, username) {
             return;
         }
 
-        if (data.type === "presence") {
+        if (data.type === "pong") {
+            // Heartbeat OK, không cần hiển thị gì.
+        } else if (data.type === "typing") {
+            noteTyping(data.username, data.is_typing);
+        } else if (data.type === "pin_update") {
+            applyPinUpdate(data._id, data.is_pinned);
+        } else if (data.type === "presence") {
             setPresence(data.username, data.online);
         } else if (data.type === "shared_pet_update") {
             if (data.room === currentRoom && worldModal && !worldModal.classList.contains("hidden")) {
@@ -1621,9 +1873,12 @@ function connectWebSocket(room, username) {
             if (message) {
                 message.querySelector(".content").textContent = "Tin nhắn đã được thu hồi";
                 message.querySelector(".content").classList.add("deleted");
+                message.classList.remove("is-pinned");
+                message.querySelector(".message-pin-badge")?.remove();
                 message.querySelector(".msg-actions")?.remove();
                 message.querySelector(".message-reactions")?.remove();
                 message.querySelector(".msg-reaction-picker")?.remove();
+                if (latestPinnedMessage?._id === data._id && currentRoom) refreshPinnedBar(currentRoom);
             }
         } else if (data.type === "call_signal") {
             handleCallSignal(data);
@@ -1679,6 +1934,9 @@ function connectWebSocket(room, username) {
     activeSocket.onclose = (event) => {
         if (socket !== activeSocket) return;
         socket = null;
+        stopHeartbeat();
+        typingUsers.clear();
+        renderTypingIndicator();
         setPresence(currentTargetUser, false);
         if (musicSyncRoom === room) resetMusicSyncSession(false);
         if (activeCall?.room === room || pendingCallInvite?.room === room) finishVideoCall(false);
@@ -1713,6 +1971,13 @@ function renderMessage(message) {
     const isSent = message.sender === currentUsername;
     item.className = `msg ${isSent ? "sent" : "received"}`;
     if (message._id) item.id = `msg-${message._id}`;
+    if (message.is_pinned) {
+        item.classList.add("is-pinned");
+        const pinBadge = document.createElement("div");
+        pinBadge.className = "message-pin-badge";
+        pinBadge.textContent = "📌 Đã ghim";
+        item.append(pinBadge);
+    }
 
     if (currentRoom.startsWith("group_") && !isSent) {
         const sender = document.createElement("div");
@@ -1867,6 +2132,20 @@ function renderMessage(message) {
         reply.textContent = "Trả lời";
         reply.addEventListener("click", () => setPendingReply(message));
         actions.append(reply);
+        const pinAction = document.createElement("button");
+        pinAction.type = "button";
+        pinAction.className = "msg-pin-action";
+        pinAction.textContent = message.is_pinned ? "Bỏ ghim" : "📌 Ghim";
+        pinAction.addEventListener("click", () => {
+            if (socket?.readyState !== WebSocket.OPEN) return alert("Đang kết nối lại. Vui lòng thử lại.");
+            const currentlyPinned = document.getElementById(`msg-${message._id}`)?.classList.contains("is-pinned");
+            socket.send(JSON.stringify({
+                type: "pin_message",
+                message_id: message._id,
+                pinned: !currentlyPinned,
+            }));
+        });
+        actions.append(pinAction);
         const reactionToggle = document.createElement("button");
         reactionToggle.type = "button";
         reactionToggle.className = "msg-reaction-toggle";
@@ -2897,9 +3176,12 @@ if (replyComposerCancel) replyComposerCancel.addEventListener("click", clearPend
 
 if (sendBtn) sendBtn.addEventListener("click", sendMessage);
 if (messageInput) {
+    messageInput.addEventListener("input", noteComposerTyping);
+    messageInput.addEventListener("blur", stopComposerTyping);
     messageInput.addEventListener("keydown", (event) => {
         if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
+            stopComposerTyping();
             sendMessage();
         }
     });
