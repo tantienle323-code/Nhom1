@@ -49,6 +49,9 @@ ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 AUTH_SECRET = os.getenv("AUTH_SECRET", "")
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "").strip()
 TOKEN_TTL_SECONDS = 12 * 60 * 60
+REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
+LOGIN_RATE_LIMIT = 5
+LOGIN_RATE_WINDOW_SECONDS = 60
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "chat-app"
 UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -128,17 +131,25 @@ def _encode_part(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 
-def create_access_token(username: str) -> str:
+def _create_token(username: str, token_type: str, ttl_seconds: int) -> str:
     now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
     payload = _encode_part(json.dumps(
-        {"sub": username, "iat": now, "exp": now + TOKEN_TTL_SECONDS},
+        {"sub": username, "iat": now, "exp": now + ttl_seconds, "typ": token_type},
         separators=(",", ":"),
     ).encode("utf-8"))
     signature = _encode_part(hmac.new(AUTH_SECRET.encode("utf-8"), payload.encode("ascii"), hashlib.sha256).digest())
     return f"{payload}.{signature}"
 
 
-def decode_access_token(token: str) -> str:
+def create_access_token(username: str) -> str:
+    return _create_token(username, "access", TOKEN_TTL_SECONDS)
+
+
+def create_refresh_token(username: str) -> str:
+    return _create_token(username, "refresh", REFRESH_TOKEN_TTL_SECONDS)
+
+
+def _decode_token(token: str, expected_type: str | None) -> str:
     try:
         payload, supplied_signature = token.split(".", 1)
         expected_signature = _encode_part(
@@ -150,6 +161,10 @@ def decode_access_token(token: str) -> str:
         claims = json.loads(base64.urlsafe_b64decode(padded_payload).decode("utf-8"))
         if not isinstance(claims, dict):
             raise ValueError("Invalid token claims")
+        # Token cũ (trước nâng cấp) không có claim "typ": vẫn chấp nhận làm access token.
+        token_type = claims.get("typ", "access")
+        if expected_type is not None and token_type != expected_type:
+            raise ValueError("Wrong token type")
         if not isinstance(claims.get("sub"), str) or claims.get("exp", 0) <= int(
             datetime.datetime.now(datetime.timezone.utc).timestamp()
         ):
@@ -157,6 +172,50 @@ def decode_access_token(token: str) -> str:
         return claims["sub"]
     except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=401, detail="Phiên đăng nhập không hợp lệ hoặc đã hết hạn.") from exc
+
+
+def decode_access_token(token: str) -> str:
+    return _decode_token(token, "access")
+
+
+def decode_refresh_token(token: str) -> str:
+    return _decode_token(token, "refresh")
+
+
+class RefreshTokenSchema(BaseModel):
+    refresh_token: str = Field(min_length=10, max_length=4096)
+
+
+# Giới hạn đăng nhập sai: tối đa LOGIN_RATE_LIMIT lần sai trong cửa sổ trượt.
+login_failure_events: dict[str, list[float]] = {}
+login_failure_lock = asyncio.Lock()
+
+
+async def login_is_rate_limited(username: str) -> bool:
+    now = time.monotonic()
+    async with login_failure_lock:
+        recent = [
+            ts for ts in login_failure_events.get(username, [])
+            if now - ts < LOGIN_RATE_WINDOW_SECONDS
+        ]
+        login_failure_events[username] = recent
+        return len(recent) >= LOGIN_RATE_LIMIT
+
+
+async def record_login_failure(username: str) -> None:
+    now = time.monotonic()
+    async with login_failure_lock:
+        recent = [
+            ts for ts in login_failure_events.get(username, [])
+            if now - ts < LOGIN_RATE_WINDOW_SECONDS
+        ]
+        recent.append(now)
+        login_failure_events[username] = recent
+
+
+async def clear_login_failures(username: str) -> None:
+    async with login_failure_lock:
+        login_failure_events.pop(username, None)
 
 
 class AuthSchema(BaseModel):
@@ -894,17 +953,42 @@ async def register(data: RegisterSchema):
 
 @app.post("/api/login")
 async def login(data: AuthSchema):
+    if await login_is_rate_limited(data.username):
+        raise HTTPException(
+            status_code=429,
+            detail="Bạn đã đăng nhập sai quá nhiều lần. Vui lòng chờ 1 phút rồi thử lại.",
+        )
     try:
         user = await user_collection.find_one({"username": data.username})
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể kết nối cơ sở dữ liệu.") from exc
     if not user or not verify_password(data.password, user.get("password", "")):
+        await record_login_failure(data.username)
         raise HTTPException(status_code=401, detail="Sai tài khoản hoặc mật khẩu.")
+    await clear_login_failures(data.username)
     return {
         "status": "ok",
         "username": data.username,
         "is_admin": bool(ADMIN_USERNAME and hmac.compare_digest(data.username, ADMIN_USERNAME)),
         "access_token": create_access_token(data.username),
+        "refresh_token": create_refresh_token(data.username),
+        "token_type": "bearer",
+    }
+
+
+@app.post("/api/auth/refresh")
+async def refresh_access_token(data: RefreshTokenSchema):
+    username = decode_refresh_token(data.refresh_token)
+    try:
+        if not await user_collection.find_one({"username": username}, {"_id": 1}):
+            raise HTTPException(status_code=401, detail="Tài khoản không còn tồn tại.")
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể kết nối cơ sở dữ liệu.") from exc
+    return {
+        "status": "ok",
+        "username": username,
+        "access_token": create_access_token(username),
+        "refresh_token": create_refresh_token(username),
         "token_type": "bearer",
     }
 
@@ -928,17 +1012,51 @@ async def get_all_users(_: Annotated[str, Depends(get_current_username)]):
 
 
 @app.get("/api/messages/{room}")
-async def get_messages(room: str, username: Annotated[str, Depends(get_current_username)]):
+async def get_messages(
+    room: str,
+    username: Annotated[str, Depends(get_current_username)],
+    limit: int = Query(default=50, ge=1, le=100),
+    before: str | None = Query(default=None),
+):
+    """Lịch sử tin nhắn có phân trang con trỏ: truyền `before` = _id của tin
+    cũ nhất đang hiển thị để tải thêm tin cũ hơn; `limit` tối đa 100."""
     if not await is_room_member(room, username):
         raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    query: dict = {"room": room}
+    if before is not None:
+        if not ObjectId.is_valid(before):
+            raise HTTPException(status_code=400, detail="Mã tin nhắn phân trang không hợp lệ.")
+        query["_id"] = {"$lt": ObjectId(before)}
     try:
-        cursor = message_collection.find({"room": room}).sort("_id", -1).limit(50)
-        messages = await cursor.to_list(length=50)
+        cursor = message_collection.find(query).sort("_id", -1).limit(limit)
+        messages = await cursor.to_list(length=limit)
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể tải tin nhắn.") from exc
     for message in messages:
         message["_id"] = str(message["_id"])
         message["reactions"] = build_message_reaction_summary(message.get("reactions", {}))
+        message["is_pinned"] = bool(message.get("is_pinned"))
+    messages.reverse()
+    return messages
+
+
+@app.get("/api/messages/{room}/pinned")
+async def get_pinned_messages(room: str, username: Annotated[str, Depends(get_current_username)]):
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    try:
+        cursor = (
+            message_collection.find({"room": room, "is_pinned": True, "is_deleted": {"$ne": True}})
+            .sort("_id", -1)
+            .limit(50)
+        )
+        messages = await cursor.to_list(length=50)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải tin nhắn đã ghim.") from exc
+    for message in messages:
+        message["_id"] = str(message["_id"])
+        message["reactions"] = build_message_reaction_summary(message.get("reactions", {}))
+        message["is_pinned"] = True
     messages.reverse()
     return messages
 
@@ -1035,6 +1153,7 @@ async def search_room_messages(
     for message in messages:
         message["_id"] = str(message["_id"])
         message["reactions"] = build_message_reaction_summary(message.get("reactions", {}))
+        message["is_pinned"] = bool(message.get("is_pinned"))
     return messages
 
 
@@ -1059,6 +1178,7 @@ async def get_room_message(
         raise HTTPException(status_code=404, detail="Không tìm thấy tin nhắn trong cuộc trò chuyện.")
     message["_id"] = str(message["_id"])
     message["reactions"] = build_message_reaction_summary(message.get("reactions", {}))
+    message["is_pinned"] = bool(message.get("is_pinned"))
     return message
 
 
@@ -2601,7 +2721,50 @@ async def websocket_endpoint(
                 continue
             msg_type = data.get("type", "chat")
 
-            if msg_type == "chat":
+            if msg_type == "ping":
+                # Heartbeat: client gửi định kỳ để giữ kết nối và phát hiện
+                # kết nối chết lặng (half-open) sớm hơn TCP timeout.
+                try:
+                    await websocket.send_json({"type": "pong"})
+                except (WebSocketDisconnect, WebSocketDisconnected, RuntimeError):
+                    break
+            elif msg_type == "typing":
+                is_typing = data.get("is_typing")
+                if not isinstance(is_typing, bool):
+                    await send_socket_error(websocket, "Trạng thái đang nhập không hợp lệ.")
+                    continue
+                await manager.broadcast_to_room(room, {
+                    "type": "typing",
+                    "username": username,
+                    "is_typing": is_typing,
+                })
+            elif msg_type == "pin_message":
+                message_id = data.get("message_id")
+                pinned = data.get("pinned")
+                if not isinstance(message_id, str) or not ObjectId.is_valid(message_id):
+                    await send_socket_error(websocket, "Mã tin nhắn không hợp lệ.")
+                    continue
+                if not isinstance(pinned, bool):
+                    await send_socket_error(websocket, "Trạng thái ghim không hợp lệ.")
+                    continue
+                pin_query = {
+                    "_id": ObjectId(message_id),
+                    "room": room,
+                    "is_deleted": {"$ne": True},
+                }
+                result = await message_collection.update_one(
+                    pin_query, {"$set": {"is_pinned": pinned, "pinned_by": username}}
+                )
+                if not result.matched_count:
+                    await send_socket_error(websocket, "Tin nhắn không còn khả dụng để ghim.")
+                    continue
+                await manager.broadcast_to_room(room, {
+                    "type": "pin_update",
+                    "_id": message_id,
+                    "is_pinned": pinned,
+                    "pinned_by": username,
+                })
+            elif msg_type == "chat":
                 content = data.get("content")
                 if not isinstance(content, str) or not content.strip() or len(content) > 2000:
                     await send_socket_error(websocket, "Tin nhắn phải có từ 1 đến 2000 ký tự.")
@@ -2637,6 +2800,7 @@ async def websocket_endpoint(
                     "created_at": datetime.datetime.now(datetime.timezone.utc),
                     "is_edited": False,
                     "is_deleted": False,
+                    "is_pinned": False,
                     "delivered_to": [],
                     "read_by": {},
                 }
@@ -2914,7 +3078,7 @@ async def websocket_endpoint(
                     update = {"$set": {"content": new_content.strip(), "is_edited": True}}
                     event = {"type": msg_type, "_id": message_id, "new_content": new_content.strip()}
                 else:
-                    update = {"$set": {"content": "Tin nhắn đã được thu hồi", "is_deleted": True}}
+                    update = {"$set": {"content": "Tin nhắn đã được thu hồi", "is_deleted": True, "is_pinned": False}}
                     update["$unset"] = {"reactions": ""}
                     event = {"type": msg_type, "_id": message_id}
                 result = await message_collection.update_one(query, update)
@@ -3007,25 +3171,31 @@ async def get_my_groups(current_user: Annotated[str, Depends(get_current_usernam
 async def get_group_messages(
     group_id: str,
     current_user: Annotated[str, Depends(get_current_username)],
+    limit: int = Query(default=100, ge=1, le=200),
+    before: str | None = Query(default=None),
 ):
+    group_query: dict = {"$or": [{"room": group_id}, {"room_id": group_id}]}
+    if before is not None:
+        if not ObjectId.is_valid(before):
+            raise HTTPException(status_code=400, detail="Mã tin nhắn phân trang không hợp lệ.")
+        group_query["_id"] = {"$lt": ObjectId(before)}
     try:
         group = await database["groups"].find_one({"_id": group_id, "members": current_user})
         if not group:
             raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập nhóm này.")
         cursor = (
-            message_collection.find(
-                {"$or": [{"room": group_id}, {"room_id": group_id}]}
-            )
+            message_collection.find(group_query)
             .sort("_id", -1)
-            .limit(200)
+            .limit(limit)
         )
-        messages = await cursor.to_list(length=200)
+        messages = await cursor.to_list(length=limit)
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể tải tin nhắn nhóm.") from exc
     for message in messages:
         message["_id"] = str(message["_id"])
         message.setdefault("room", group_id)
         message["reactions"] = build_message_reaction_summary(message.get("reactions", {}))
+        message["is_pinned"] = bool(message.get("is_pinned"))
     messages.reverse()
     return messages
 
