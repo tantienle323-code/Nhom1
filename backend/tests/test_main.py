@@ -1839,5 +1839,57 @@ class QuickGameMatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event for event in alice.events if event["type"] == "result"][-1]["result"], "lose")
 
 
+class UpgradeDec2026Tests(unittest.IsolatedAsyncioTestCase):
+    """Tests for the Dec 2026 upgrade: refresh tokens + login rate limiting."""
+
+    def setUp(self):
+        main.login_failure_events.clear()
+
+    def test_refresh_token_round_trip(self):
+        token = main.create_refresh_token("alice")
+        self.assertEqual(main.decode_refresh_token(token), "alice")
+
+    def test_refresh_token_cannot_be_used_as_access_token(self):
+        token = main.create_refresh_token("alice")
+        with self.assertRaises(HTTPException) as error:
+            main.decode_access_token(token)
+        self.assertEqual(error.exception.status_code, 401)
+
+    def test_access_token_cannot_be_used_as_refresh_token(self):
+        token = main.create_access_token("alice")
+        with self.assertRaises(HTTPException) as error:
+            main.decode_refresh_token(token)
+        self.assertEqual(error.exception.status_code, 401)
+
+    def test_legacy_token_without_typ_is_accepted_as_access(self):
+        # Token tạo trước nâng cấp không có claim "typ" vẫn đăng nhập được.
+        import base64 as _b64
+        import hashlib as _hl
+        import hmac as _hm
+        import json as _js
+        import time as _t
+
+        payload = _b64.urlsafe_b64encode(_js.dumps(
+            {"sub": "alice", "iat": int(_t.time()), "exp": int(_t.time()) + 3600},
+            separators=(",", ":"),
+        ).encode()).rstrip(b"=").decode()
+        signature = _b64.urlsafe_b64encode(
+            _hm.new(main.AUTH_SECRET.encode(), payload.encode(), _hl.sha256).digest()
+        ).rstrip(b"=").decode()
+        self.assertEqual(main.decode_access_token(f"{payload}.{signature}"), "alice")
+
+    async def test_login_rate_limit_after_repeated_failures(self):
+        for _ in range(main.LOGIN_RATE_LIMIT):
+            await main.record_login_failure("alice")
+        self.assertTrue(await main.login_is_rate_limited("alice"))
+        await main.clear_login_failures("alice")
+        self.assertFalse(await main.login_is_rate_limited("alice"))
+
+    async def test_login_rate_limit_is_per_user(self):
+        for _ in range(main.LOGIN_RATE_LIMIT):
+            await main.record_login_failure("alice")
+        self.assertFalse(await main.login_is_rate_limited("bob"))
+
+
 if __name__ == "__main__":
     unittest.main()
