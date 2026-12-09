@@ -1,0 +1,34 @@
+# Chat Realtime — chạy nhanh bằng Docker (app + MongoDB)
+# Cách dùng: copy .env.example thành .env, sửa giá trị, rồi: docker compose up --build
+services:
+  mongo:
+    image: mongo:8
+    container_name: chat-realtime-mongo
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+    # Chỉ mở Mongo ra localhost của máy chủ, không public ra Internet.
+    ports:
+      - "127.0.0.1:27017:27017"
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: chat-realtime-app
+    restart: unless-stopped
+    depends_on:
+      - mongo
+    environment:
+      MONGO_URI: "mongodb://mongo:27017"
+      AUTH_SECRET: "${AUTH_SECRET:?Hay dat AUTH_SECRET trong file .env}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+      ENVIRONMENT: "${ENVIRONMENT:-production}"
+      CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}"
+      YOUTUBE_API_KEY: "${YOUTUBE_API_KEY:-}"
+    ports:
+      - "8000:8000"
+
+volumes:
+  mongo-data:

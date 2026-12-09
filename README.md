@@ -71,3 +71,18 @@ Nếu chưa cấu hình `ADMIN_USERNAME` và `ADMIN_PASSWORD`, các chức năng
    Trên máy khác, mở `http://DIA-CHI-IP:8000` (ví dụ `http://10.0.0.25:8000`). Máy chủ cần bật và backend phải tiếp tục chạy. Nếu Wi-Fi cấp IP mới, hãy tra lại địa chỉ.
 
 Không tạo port forwarding trên router và không mở luật firewall cho mọi mạng: hướng dẫn này chỉ dành cho cùng một mạng nội bộ. Muốn chia sẻ qua Internet cần triển khai lên dịch vụ host riêng; chưa có dịch vụ công khai nào được tạo.
+
+## Nâng cấp 09/12/2026
+
+Các phần dưới đây được bổ sung trên nền tính năng sẵn có (chat riêng/nhóm, reaction, sửa/thu hồi tin, ghim cuộc trò chuyện, presence, tự kết nối lại với backoff, giới hạn 8 tin/10 giây):
+
+- **Refresh token:** đăng nhập trả thêm `refresh_token` (7 ngày, claim `typ=refresh`, tách bạch với access token 12 giờ). `POST /api/auth/refresh` đổi cặp token mới; frontend tự làm mới access token khi gặp 401 rồi thử lại yêu cầu một lần trước khi đăng xuất. Token cũ không có claim `typ` vẫn được chấp nhận làm access token.
+- **Giới hạn đăng nhập sai:** tối đa 5 lần sai / 60 giây cho mỗi tài khoản, vượt quá trả HTTP 429; đăng nhập đúng sẽ xóa bộ đếm.
+- **Phân trang tin nhắn:** `GET /api/messages/{room}` và `GET /api/groups/{group_id}/messages` nhận `limit` (mặc định 50/100) và con trỏ `before` (lấy tin cũ hơn tin có `_id` đó). Giao diện có nút **↑ Tải tin nhắn cũ hơn** giữ nguyên vị trí cuộn.
+- **Ghim tin nhắn:** trong menu ⋯ của mỗi tin chọn **📌 Ghim / Bỏ ghim** (WebSocket `pin_message` → broadcast `pin_update`); thanh **Tin đã ghim** phía trên khung chat bấm để nhảy tới tin; `GET /api/messages/{room}/pinned` trả danh sách tin đã ghim. Thu hồi tin sẽ tự bỏ ghim.
+- **Đang nhập (typing):** WebSocket `typing` được máy chủ chuyển tiếp trong phòng; giao diện hiện “X đang nhập…” và tự ẩn sau 4 giây.
+- **Heartbeat WebSocket:** client gửi `ping` mỗi 25 giây, máy chủ trả `pong` để phát hiện kết nối chết lặng sớm hơn.
+- **Giao diện sáng/tối:** nút ☀️/🌙 ở thanh điều hướng bên trái, lựa chọn lưu trong `localStorage` (`chat_theme`) và được áp dụng trước khi trang vẽ để không nhấp nháy.
+- **Docker:** `docker compose up --build` chạy app + MongoDB 8 (copy `.env.example` thành `.env` và đặt `AUTH_SECRET` trước).
+
+Kiểm tra: `python -m unittest discover -s backend/tests` (có thêm `UpgradeDec2026Tests` cho refresh token và giới hạn đăng nhập).
