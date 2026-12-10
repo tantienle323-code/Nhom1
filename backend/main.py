@@ -52,6 +52,13 @@ TOKEN_TTL_SECONDS = 12 * 60 * 60
 REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
 LOGIN_RATE_LIMIT = 5
 LOGIN_RATE_WINDOW_SECONDS = 60
+# MVP tích hợp Bot Giá Vàng: ứng dụng giá vàng đẩy tín hiệu sang qua
+# POST /api/bot/gold-signal, xác thực bằng header X-Bot-Secret khớp BOT_SECRET.
+BOT_SECRET = os.getenv("BOT_SECRET", "").strip()
+GOLD_BOT_USERNAME = "goldbot"
+GOLD_BOT_DISPLAY_NAME = "Bot Giá Vàng"
+GOLD_SIGNALS_ROOM = "gold-signals"
+GOLD_SIGNAL_TYPES = {"price", "forecast", "alert"}
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "chat-app"
 UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -93,6 +100,11 @@ async def lifespan(_: FastAPI):
                     "created_at": datetime.datetime.now(datetime.timezone.utc),
                 })
                 logger.info("Created the configured admin account.")
+        try:
+            await ensure_gold_bot_account()
+        except Exception:
+            # Bot còn được tạo lười ở lần tín hiệu đầu tiên; không chặn khởi động.
+            logger.warning("Could not initialize the gold bot account at startup.", exc_info=True)
     except PyMongoError:
         logger.exception("Could not initialize the database.")
         raise
@@ -112,7 +124,7 @@ app.add_middleware(
     ],
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-Bot-Secret"],
 )
 
 
@@ -410,6 +422,32 @@ class PinnedRoomSchema(BaseModel):
     pinned: bool
 
 
+class GoldSignalSchema(BaseModel):
+    """Tín hiệu do ứng dụng giá vàng đẩy sang qua bot (MVP tích hợp)."""
+
+    type: str
+    title: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=2000)
+    room: str = GOLD_SIGNALS_ROOM
+    source: str = "gold-app"
+
+    @field_validator("type")
+    @classmethod
+    def validate_signal_type(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in GOLD_SIGNAL_TYPES:
+            raise ValueError("Loại tín hiệu không được hỗ trợ.")
+        return value
+
+    @field_validator("title", "body")
+    @classmethod
+    def strip_signal_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Nội dung tín hiệu không được để trống.")
+        return value
+
+
 PERSPECTIVE_ROLES = (
     ("Người trong cuộc", "Hãy suy nghĩ như người đang trực tiếp đối mặt tình huống."),
     ("Gia đình", "Hãy nhìn vấn đề từ góc độ gia đình và những người thân."),
@@ -456,7 +494,7 @@ async def available_chat_rooms(username: str, pinned_rooms: list[str]) -> list[s
         for user in users
     }
     group_rooms = {group["_id"] for group in groups}
-    known_rooms = private_rooms | group_rooms
+    known_rooms = private_rooms | group_rooms | {GOLD_SIGNALS_ROOM}
     return list(
         (set(active_rooms) & known_rooms)
         | (set(pinned_rooms) & known_rooms)
@@ -834,6 +872,10 @@ def private_room_id(username_a: str, username_b: str) -> str:
 
 
 async def is_room_member(room: str, username: str) -> bool:
+    if room == GOLD_SIGNALS_ROOM:
+        # Phòng tín hiệu giá vàng là phòng công khai: mọi tài khoản đã đăng ký
+        # đều vào được (endpoint WebSocket còn kiểm tra tài khoản tồn tại).
+        return True
     if room.startswith("group_"):
         try:
             return await database["groups"].find_one(
@@ -933,6 +975,8 @@ async def search_youtube_videos(
 async def register(data: RegisterSchema):
     if ADMIN_USERNAME and hmac.compare_digest(data.username, ADMIN_USERNAME):
         raise HTTPException(status_code=409, detail="Tài khoản quản trị được tạo từ cấu hình máy chủ.")
+    if hmac.compare_digest(data.username, GOLD_BOT_USERNAME):
+        raise HTTPException(status_code=409, detail="Tài khoản bot hệ thống không thể đăng ký.")
     try:
         if await user_collection.find_one({"phone": data.phone}, {"_id": 1}):
             raise HTTPException(status_code=409, detail="Số điện thoại đã được đăng ký.")
@@ -1004,11 +1048,104 @@ async def get_me(username: Annotated[str, Depends(get_current_username)]):
 @app.get("/api/users")
 async def get_all_users(_: Annotated[str, Depends(get_current_username)]):
     try:
-        cursor = user_collection.find({}, {"username": 1, "_id": 0}).sort("username", 1)
+        # Ẩn tài khoản bot hệ thống khỏi danh sách người dùng có thể trò chuyện.
+        cursor = user_collection.find(
+            {"username": {"$ne": GOLD_BOT_USERNAME}}, {"username": 1, "_id": 0}
+        ).sort("username", 1)
         users = await cursor.to_list(length=5000)
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể tải danh sách tài khoản.") from exc
     return [user["username"] for user in users]
+
+
+async def ensure_gold_bot_account() -> None:
+    """Tạo tài khoản bot hệ thống + phòng tín hiệu mặc định nếu chưa có.
+
+    Bot không đăng nhập bằng mật khẩu (mật khẩu ngẫu nhiên, không lưu ở đâu);
+    nó chỉ đăng tin qua POST /api/bot/gold-signal với BOT_SECRET. Phòng
+    "gold-signals" là phòng công khai theo mã phòng (xem is_room_member),
+    document trong collection groups chỉ giữ metadata hiển thị của phòng.
+    """
+    try:
+        bot = await user_collection.find_one({"username": GOLD_BOT_USERNAME}, {"_id": 1})
+        if not bot:
+            try:
+                await user_collection.insert_one({
+                    "username": GOLD_BOT_USERNAME,
+                    "password": hash_password(secrets.token_urlsafe(32)),
+                    "created_at": datetime.datetime.now(datetime.timezone.utc),
+                    "bio": "Bot tự động đăng giá, dự báo và cảnh báo từ ứng dụng Phân tích giá vàng.",
+                    "avatar_url": "",
+                    "is_bot": True,
+                    "display_name": GOLD_BOT_DISPLAY_NAME,
+                })
+            except DuplicateKeyError:
+                pass
+        await database["groups"].update_one(
+            {"_id": GOLD_SIGNALS_ROOM},
+            {
+                "$setOnInsert": {
+                    "name": "Tín hiệu giá vàng",
+                    "created_by": GOLD_BOT_USERNAME,
+                    "members": [],
+                    "public": True,
+                    "created_at": datetime.datetime.now(datetime.timezone.utc),
+                }
+            },
+            upsert=True,
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể khởi tạo bot giá vàng.") from exc
+
+
+@app.post("/api/bot/gold-signal")
+async def receive_gold_signal(data: GoldSignalSchema, request: Request):
+    """Nhận tín hiệu từ ứng dụng giá vàng và đăng vào phòng gold-signals.
+
+    Xác thực bằng header X-Bot-Secret khớp BOT_SECRET của backend chat
+    (không dùng tài khoản người dùng). BOT_SECRET chưa cấu hình → 503,
+    secret sai/thiếu → 401, cả hai đều không tạo tin. Tin hợp lệ được lưu
+    như tin chat thường (sender=goldbot) và broadcast realtime qua
+    WebSocket tới mọi người đang mở phòng.
+    """
+    if not BOT_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="BOT_SECRET chưa được cấu hình trên máy chủ chat.",
+        )
+    provided_secret = request.headers.get("x-bot-secret", "")
+    if not provided_secret or not hmac.compare_digest(provided_secret, BOT_SECRET):
+        raise HTTPException(status_code=401, detail="Bot secret không hợp lệ.")
+    if data.room != GOLD_SIGNALS_ROOM:
+        raise HTTPException(status_code=400, detail="Bot chỉ được đăng vào phòng gold-signals.")
+    await ensure_gold_bot_account()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    message = {
+        "type": "chat",
+        "room": GOLD_SIGNALS_ROOM,
+        "sender": GOLD_BOT_USERNAME,
+        "content": data.body,
+        "title": data.title,
+        "signal_type": data.type,
+        "source": data.source,
+        "is_bot": True,
+        "timestamp": now.strftime("%H:%M"),
+        "created_at": now,
+        "is_edited": False,
+        "is_deleted": False,
+        "is_pinned": False,
+        "delivered_to": [],
+        "read_by": {},
+    }
+    try:
+        result = await message_collection.insert_one(message)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể lưu tín hiệu giá vàng.") from exc
+    message["_id"] = str(result.inserted_id)
+    message["created_at"] = now.isoformat()
+    message["reactions"] = []
+    await manager.broadcast_to_room(GOLD_SIGNALS_ROOM, message)
+    return {"ok": True, "message_id": message["_id"]}
 
 
 @app.get("/api/messages/{room}")
