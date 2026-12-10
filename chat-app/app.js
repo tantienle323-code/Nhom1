@@ -37,6 +37,8 @@ let accessToken = localStorage.getItem(TOKEN_KEY) || "";
 let isRegisterMode = false;
 let users = [];
 let groups = [];
+const GOLD_ROOM_ID = "gold-signals";
+const GOLD_BOT_USERNAME = "goldbot";
 let pinnedRooms = [];
 let unreadCounts = {};
 let chatStateTimer = null;
@@ -612,16 +614,42 @@ function renderUsersList() {
     renderPinnedChats();
 }
 
+function createGoldRoomItem() {
+    const item = document.createElement("li");
+    item.className = `tg-chat-item${currentRoom === GOLD_ROOM_ID ? " active" : ""}`;
+    item.addEventListener("click", () => switchGoldRoom());
+    const avatar = document.createElement("span");
+    avatar.className = "tg-group-avatar gold-room-avatar";
+    avatar.setAttribute("aria-hidden", "true");
+    avatar.textContent = "📈";
+    const info = document.createElement("div");
+    info.className = "info";
+    const name = document.createElement("h4");
+    name.textContent = "Tín hiệu giá vàng";
+    const detail = document.createElement("p");
+    detail.textContent = "Bot Giá Vàng · cập nhật tự động";
+    info.append(name, detail);
+    item.append(avatar, info);
+    appendUnreadBadge(item, GOLD_ROOM_ID);
+    item.append(createPinButton(GOLD_ROOM_ID));
+    return item;
+}
+
 function renderGroupsList() {
     if (!groupsList) return;
     groupsList.replaceChildren();
     const filter = userSearch ? userSearch.value.trim().toLocaleLowerCase() : "";
     const visibleGroups = groups.filter((group) => group.name.toLocaleLowerCase().includes(filter));
+    // Phòng tín hiệu giá vàng là phòng công khai, luôn hiện cho mọi tài khoản.
+    const showGoldRoom = "tín hiệu giá vàng".includes(filter);
+    if (showGoldRoom) groupsList.append(createGoldRoomItem());
     if (!visibleGroups.length) {
-        const empty = document.createElement("li");
-        empty.className = "tg-empty-notice";
-        empty.textContent = "Chưa tham gia nhóm nào";
-        groupsList.append(empty);
+        if (!showGoldRoom) {
+            const empty = document.createElement("li");
+            empty.className = "tg-empty-notice";
+            empty.textContent = "Chưa tham gia nhóm nào";
+            groupsList.append(empty);
+        }
         renderPinnedChats();
         return;
     }
@@ -649,6 +677,7 @@ function renderGroupsList() {
 }
 
 function getConversationDetails(room) {
+    if (room === GOLD_ROOM_ID) return { room, label: "Tín hiệu giá vàng", gold: true };
     const group = groups.find((item) => item.id === room);
     if (group) return { room, label: group.name, group };
     const user = users.find((item) => getPrivateRoomId(currentUsername, item.username) === room);
@@ -697,18 +726,21 @@ function renderPinnedChats() {
         const item = document.createElement("li");
         item.className = `tg-chat-item${currentRoom === conversation.room ? " active" : ""}`;
         item.addEventListener("click", () => {
-            if (conversation.group) switchGroupChat(conversation.group);
+            if (conversation.gold) switchGoldRoom();
+            else if (conversation.group) switchGroupChat(conversation.group);
             else switchPrivateChat(conversation.user.username, conversation.user.avatar);
         });
         const avatar = document.createElement("span");
-        avatar.className = conversation.group ? "tg-group-avatar" : "tg-avatar tg-pinned-avatar";
-        avatar.textContent = conversation.group ? "👥" : "✉";
+        avatar.className = conversation.group || conversation.gold ? "tg-group-avatar" : "tg-avatar tg-pinned-avatar";
+        avatar.textContent = conversation.gold ? "📈" : conversation.group ? "👥" : "✉";
         const info = document.createElement("div");
         info.className = "info";
         const name = document.createElement("h4");
         name.textContent = conversation.label;
         const detail = document.createElement("p");
-        detail.textContent = conversation.group ? `${conversation.group.members.length} thành viên` : "Trò chuyện riêng";
+        detail.textContent = conversation.gold
+            ? "Bot Giá Vàng · cập nhật tự động"
+            : conversation.group ? `${conversation.group.members.length} thành viên` : "Trò chuyện riêng";
         info.append(name, detail);
         item.append(avatar, info);
         appendUnreadBadge(item, conversation.room);
@@ -844,6 +876,57 @@ async function switchGroupChat(group) {
         connectWebSocket(room, currentUsername);
     } catch (error) {
         alert(error.message || "Không thể mở nhóm chat.");
+    }
+}
+
+async function switchGoldRoom() {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    reconnectingRoom = "";
+    reconnectAttempts = 0;
+    clearPendingReply();
+    finishVideoCall();
+    resetMusicSyncSession(true);
+    pendingMusicInvite = null;
+    if (musicInviteBanner) musicInviteBanner.classList.add("hidden");
+    currentTargetUser = "";
+    currentRoom = GOLD_ROOM_ID;
+    updateVideoCallButton();
+    if (conversationInfoButton) conversationInfoButton.disabled = false;
+    if (worldOpenButton) worldOpenButton.disabled = true;
+    if (perspectiveOpenButton) perspectiveOpenButton.disabled = true;
+    if (perspectiveModal) perspectiveModal.classList.add("hidden");
+    if (perspectiveRefreshTimer) clearInterval(perspectiveRefreshTimer);
+    perspectiveRefreshTimer = null;
+    perspectiveTopics = [];
+    selectedPerspectiveTopicId = "";
+    if (worldModal) worldModal.classList.add("hidden");
+    stopSharedPetRefresh();
+    clearMemorySource();
+    if (socket) {
+        const oldSocket = socket;
+        socket = null;
+        oldSocket.close();
+    }
+    if (headerName) headerName.textContent = "Tín hiệu giá vàng";
+    setAvatarImage(headerAvatar, DEFAULT_AVATAR);
+    if (headerStatus) {
+        headerStatus.textContent = "Bot Giá Vàng · cập nhật tự động";
+        headerStatus.classList.remove("is-online");
+    }
+    setAvatarImage(conversationInfoAvatar, DEFAULT_AVATAR);
+    updateMusicShareControls();
+    if (chatLayout) chatLayout.classList.add("mobile-chat-open");
+    renderUsersList();
+    renderGroupsList();
+    void openConversationInfo(false);
+    try {
+        await loadHistory(GOLD_ROOM_ID);
+        if (currentRoom !== GOLD_ROOM_ID) return;
+        await markChatRead(GOLD_ROOM_ID);
+        connectWebSocket(GOLD_ROOM_ID, currentUsername);
+    } catch (error) {
+        alert(error.message || "Không thể mở phòng tín hiệu giá vàng.");
     }
 }
 
@@ -1599,9 +1682,11 @@ async function loadHistory(room) {
     if (currentRoom !== room) return;
     if (!history.length) {
         showEmptyConversation(
-            "Bắt đầu cuộc trò chuyện",
-            "Gửi lời chào đầu tiên để mở đầu câu chuyện của hai bạn.",
-            "✉",
+            room === GOLD_ROOM_ID ? "Chưa có tín hiệu nào" : "Bắt đầu cuộc trò chuyện",
+            room === GOLD_ROOM_ID
+                ? "Bot Giá Vàng sẽ tự đăng giá, dự báo và cảnh báo vào phòng này."
+                : "Gửi lời chào đầu tiên để mở đầu câu chuyện của hai bạn.",
+            room === GOLD_ROOM_ID ? "📈" : "✉",
         );
     } else {
         for (const message of history) renderMessage(message);
@@ -1647,22 +1732,6 @@ async function loadOlderMessages() {
 if (loadOlderBtn) loadOlderBtn.addEventListener("click", () => {
     loadOlderMessages().catch((error) => console.error("Không thể tải tin cũ hơn:", error));
 });
-
-if (pinnedBar) {
-    const goToPinned = () => {
-        if (!latestPinnedMessage?._id) return;
-        const target = document.getElementById(`msg-${latestPinnedMessage._id}`);
-        if (target) {
-            target.scrollIntoView({ behavior: "smooth", block: "center" });
-            target.classList.add("message-reply-target");
-            setTimeout(() => target.classList.remove("message-reply-target"), 1400);
-        }
-    };
-    pinnedBar.addEventListener("click", goToPinned);
-    pinnedBar.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); goToPinned(); }
-    });
-}
 
 async function markChatRead(room) {
     if (!room || room !== currentRoom || document.visibilityState !== "visible") return;
@@ -1752,6 +1821,23 @@ function stopComposerTyping() {
 const pinnedBar = document.getElementById("pinned-messages-bar");
 const pinnedPreview = document.getElementById("pinned-messages-preview");
 let latestPinnedMessage = null;
+
+if (pinnedBar) {
+    const goToPinned = () => {
+        if (!latestPinnedMessage?._id) return;
+        const target = document.getElementById(`msg-${latestPinnedMessage._id}`);
+        if (target) {
+            target.scrollIntoView({ behavior: "smooth", block: "center" });
+            target.classList.add("message-reply-target");
+            setTimeout(() => target.classList.remove("message-reply-target"), 1400);
+        }
+    };
+    pinnedBar.addEventListener("click", goToPinned);
+    pinnedBar.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); goToPinned(); }
+    });
+}
+
 
 function updatePinnedBar(message) {
     if (!pinnedBar || !pinnedPreview) return;
@@ -1969,7 +2055,9 @@ function renderMessage(message) {
     messagesContainer.querySelector(".tg-empty-notice, .chat-welcome, .chat-thread-empty")?.remove();
     const item = document.createElement("div");
     const isSent = message.sender === currentUsername;
+    const isBotMessage = Boolean(message.is_bot) || message.sender === GOLD_BOT_USERNAME;
     item.className = `msg ${isSent ? "sent" : "received"}`;
+    if (isBotMessage) item.classList.add("bot-message");
     if (message._id) item.id = `msg-${message._id}`;
     if (message.is_pinned) {
         item.classList.add("is-pinned");
@@ -1979,10 +2067,16 @@ function renderMessage(message) {
         item.append(pinBadge);
     }
 
-    if (currentRoom.startsWith("group_") && !isSent) {
+    if ((currentRoom.startsWith("group_") || currentRoom === GOLD_ROOM_ID) && !isSent) {
         const sender = document.createElement("div");
         sender.className = "tg-group-sender";
-        sender.textContent = message.sender || "Thành viên";
+        sender.textContent = isBotMessage ? "Bot Giá Vàng" : (message.sender || "Thành viên");
+        if (isBotMessage) {
+            const badge = document.createElement("span");
+            badge.className = "bot-badge";
+            badge.textContent = "BOT";
+            sender.append(" ", badge);
+        }
         item.append(sender);
     }
 
@@ -2022,6 +2116,12 @@ function renderMessage(message) {
             }
         });
         content.append(quote);
+    }
+    if (isBotMessage && message.title && !message.is_deleted) {
+        const title = document.createElement("strong");
+        title.className = "bot-message-title";
+        title.textContent = message.title;
+        content.append(title);
     }
     if (message.is_deleted) {
         content.textContent = "Tin nhắn đã được thu hồi";
