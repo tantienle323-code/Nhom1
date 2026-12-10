@@ -2458,3 +2458,28 @@ html[data-theme="light"] .msg.received .content { background: #ffffff; color: va
     .pinned-messages-bar small { max-width: 38ch; }
     .typing-indicator { padding: 5px 12px; }
 }
+
+/* ===== MVP tích hợp Bot Giá Vàng: phòng tín hiệu + tin của bot ===== */
+.gold-room-avatar { background: #6b5518; }
+.msg.bot-message .content {
+    border: 1px solid rgba(240, 185, 11, .45);
+    background: #2a2410;
+}
+.bot-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: #f0b90b;
+    color: #1a1a1a;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: .04em;
+    vertical-align: 1px;
+}
+.bot-message-title { display: block; margin-bottom: 4px; font-size: 13.5px; }
+html[data-theme="light"] .msg.bot-message .content {
+    background: #fff7e0;
+    border-color: rgba(176, 132, 0, .4);
+    color: var(--text-main);
+}
