@@ -1891,5 +1891,153 @@ class UpgradeDec2026Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await main.login_is_rate_limited("bob"))
 
 
+class GoldBotSignalTests(unittest.IsolatedAsyncioTestCase):
+    """MVP tích hợp: POST /api/bot/gold-signal (header X-Bot-Secret)."""
+
+    def _payload(self, **overrides):
+        payload = {
+            "type": "alert",
+            "title": "Cảnh báo giá SJC",
+            "body": "SJC bán ra vượt 136.000.000 ₫/lượng.",
+            "room": "gold-signals",
+            "source": "gold-app",
+        }
+        payload.update(overrides)
+        return main.GoldSignalSchema(**payload)
+
+    def _request(self, secret=None):
+        headers = [] if secret is None else [(b"x-bot-secret", secret.encode())]
+        return Request({
+            "type": "http",
+            "method": "POST",
+            "path": "/api/bot/gold-signal",
+            "headers": headers,
+        })
+
+    def test_signal_schema_rejects_unknown_type(self):
+        with self.assertRaises(ValidationError):
+            self._payload(type="news")
+
+    def test_signal_schema_defaults_room_and_source(self):
+        payload = main.GoldSignalSchema(type="price", title="Giá SJC", body="Mua 132 · Bán 136")
+        self.assertEqual(payload.room, "gold-signals")
+        self.assertEqual(payload.source, "gold-app")
+
+    async def test_gold_room_is_public_for_any_registered_user(self):
+        self.assertTrue(await main.is_room_member(main.GOLD_SIGNALS_ROOM, "alice"))
+
+    async def test_signal_rejected_when_bot_secret_not_configured(self):
+        with patch.object(main, "BOT_SECRET", ""):
+            with self.assertRaises(HTTPException) as error:
+                await main.receive_gold_signal(self._payload(), self._request("anything"))
+        self.assertEqual(error.exception.status_code, 503)
+
+    async def test_signal_rejected_with_wrong_or_missing_secret(self):
+        inserted = []
+
+        class Messages:
+            async def insert_one(self, doc):
+                inserted.append(doc)
+
+        with (
+            patch.object(main, "BOT_SECRET", "s3cret"),
+            patch.object(main, "message_collection", Messages()),
+        ):
+            for request in (self._request("wrong"), self._request(None)):
+                with self.assertRaises(HTTPException) as error:
+                    await main.receive_gold_signal(self._payload(), request)
+                self.assertEqual(error.exception.status_code, 401)
+        self.assertEqual(inserted, [])
+
+    async def test_signal_rejected_for_other_room(self):
+        with patch.object(main, "BOT_SECRET", "s3cret"):
+            with self.assertRaises(HTTPException) as error:
+                await main.receive_gold_signal(
+                    self._payload(room="group_abc"), self._request("s3cret")
+                )
+        self.assertEqual(error.exception.status_code, 400)
+
+    async def test_signal_with_correct_secret_creates_bot_message_and_broadcasts(self):
+        inserted = {}
+        broadcasts = []
+
+        class Messages:
+            async def insert_one(self, doc):
+                result = AsyncMock()
+                result.inserted_id = main.ObjectId()
+                inserted.update(doc)
+                inserted["_inserted_id"] = result.inserted_id
+                return result
+
+        class Manager:
+            async def broadcast_to_room(self, room, data):
+                broadcasts.append((room, data))
+
+        with (
+            patch.object(main, "BOT_SECRET", "s3cret"),
+            patch.object(main, "message_collection", Messages()),
+            patch.object(main, "manager", Manager()),
+            patch.object(main, "ensure_gold_bot_account", AsyncMock()),
+        ):
+            result = await main.receive_gold_signal(self._payload(), self._request("s3cret"))
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["message_id"], str(inserted["_inserted_id"]))
+        self.assertEqual(inserted["sender"], main.GOLD_BOT_USERNAME)
+        self.assertEqual(inserted["room"], main.GOLD_SIGNALS_ROOM)
+        self.assertEqual(inserted["signal_type"], "alert")
+        self.assertEqual(inserted["title"], "Cảnh báo giá SJC")
+        self.assertTrue(inserted["is_bot"])
+        self.assertEqual(len(broadcasts), 1)
+        room, data = broadcasts[0]
+        self.assertEqual(room, main.GOLD_SIGNALS_ROOM)
+        self.assertEqual(data["_id"], result["message_id"])
+        self.assertEqual(data["sender"], main.GOLD_BOT_USERNAME)
+
+    async def test_ensure_gold_bot_account_creates_user_and_room_once(self):
+        class Users:
+            def __init__(self):
+                self.inserted = None
+
+            async def find_one(self, query, projection):
+                return None
+
+            async def insert_one(self, doc):
+                self.inserted = doc
+
+        class Groups:
+            def __init__(self):
+                self.call = None
+
+            async def update_one(self, query, update, upsert):
+                self.call = (query, update, upsert)
+
+        class FakeDatabase:
+            def __init__(self, groups):
+                self._groups = groups
+
+            def __getitem__(self, name):
+                self.requested = name
+                return self._groups
+
+        users = Users()
+        groups = Groups()
+        fake_db = FakeDatabase(groups)
+        with (
+            patch.object(main, "user_collection", users),
+            patch.object(main, "database", fake_db),
+        ):
+            await main.ensure_gold_bot_account()
+        self.assertIsNotNone(users.inserted)
+        self.assertEqual(users.inserted["username"], main.GOLD_BOT_USERNAME)
+        self.assertTrue(users.inserted["is_bot"])
+        self.assertEqual(users.inserted["display_name"], main.GOLD_BOT_DISPLAY_NAME)
+        self.assertEqual(fake_db.requested, "groups")
+        query, update, upsert = groups.call
+        self.assertEqual(query, {"_id": main.GOLD_SIGNALS_ROOM})
+        self.assertEqual(update["$setOnInsert"]["name"], "Tín hiệu giá vàng")
+        self.assertTrue(upsert)
+
+
 if __name__ == "__main__":
     unittest.main()
