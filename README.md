@@ -86,3 +86,27 @@ Các phần dưới đây được bổ sung trên nền tính năng sẵn có (
 - **Docker:** `docker compose up --build` chạy app + MongoDB 8 (copy `.env.example` thành `.env` và đặt `AUTH_SECRET` trước).
 
 Kiểm tra: `python -m unittest discover -s backend/tests` (có thêm `UpgradeDec2026Tests` cho refresh token và giới hạn đăng nhập).
+
+## Tích hợp Bot Giá Vàng (MVP)
+
+Phòng **Tín hiệu giá vàng** (`gold-signals`) là phòng chat công khai cho mọi tài khoản: bot hệ thống **Bot Giá Vàng** (`goldbot`) tự đăng giá, dự báo và cảnh báo từ ứng dụng Phân tích giá vàng, mọi người đang mở phòng sẽ nhận realtime qua WebSocket như tin chat thường. Tài khoản bot được backend tự tạo khi khởi động hoặc ở tín hiệu đầu tiên; bot không đăng nhập bằng mật khẩu và không hiện trong danh sách người dùng.
+
+Luồng: ứng dụng giá vàng gọi `POST /api/bot/gold-signal` với header `X-Bot-Secret` → backend kiểm tra secret → lưu tin (sender `goldbot`, kèm `title`, `signal_type`, `source`) → broadcast WebSocket tới phòng `gold-signals` → giao diện hiển thị tin bot nổi bật (nhãn **BOT**, viền vàng, tiêu đề in đậm).
+
+**Đặt secret hai bên cho khớp:**
+
+- Backend chat: biến môi trường `BOT_SECRET` (khi chạy Docker: trong file `.env` copy từ `.env.example`; khi chạy trực tiếp: đặt trong `backend/.env`). Để trống/không đặt = bot bị tắt, endpoint trả 503.
+- Ứng dụng giá vàng: cấu hình cùng một giá trị `BOT_SECRET` (và địa chỉ backend chat) ở phía app vàng. Hai giá trị phải giống hệt nhau; sai hoặc thiếu header → 401 và không tạo tin.
+
+Tạo secret: `python -c "import secrets; print(secrets.token_urlsafe(32))"`
+
+**Gọi thử bằng curl:**
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/bot/gold-signal \
+  -H "Content-Type: application/json" \
+  -H "X-Bot-Secret: <BOT_SECRET của backend chat>" \
+  -d '{"type": "price", "title": "Giá SJC hôm nay", "body": "Mua 132.000.000 · Bán 136.000.000 ₫/lượng", "room": "gold-signals", "source": "gold-app"}'
+```
+
+`type` nhận `price` | `forecast` | `alert`. Thành công trả `200 {"ok": true, "message_id": "..."}`. Bot chỉ được đăng vào phòng `gold-signals` (phòng khác → 400).
