@@ -2207,5 +2207,96 @@ class PollForwardMentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.status_code, 403)
 
 
+class GoldTickerTests(unittest.IsolatedAsyncioTestCase):
+    """GET /api/gold/ticker: thanh giá vàng trên cùng màn hình chat."""
+
+    def setUp(self):
+        main._gold_ticker_cache.update({"fetched_at": 0.0, "payload": None})
+
+    def tearDown(self):
+        main._gold_ticker_cache.update({"fetched_at": 0.0, "payload": None})
+
+    async def test_ticker_returns_fetched_price(self):
+        payload = {
+            "available": True,
+            "price": 4330.5,
+            "change": 30.5,
+            "change_pct": 0.7093,
+            "quote_time": "2026-12-11T10:00:00+07:00",
+            "source": main.GOLD_TICKER_SOURCE,
+        }
+        with patch.object(main, "fetch_gold_ticker", return_value=payload) as fetch:
+            result = await main.get_gold_ticker("alice")
+        fetch.assert_called_once_with()
+        self.assertEqual(result, payload)
+
+    async def test_ticker_fetch_failure_returns_unavailable_not_error(self):
+        with patch.object(main, "fetch_gold_ticker", side_effect=OSError("network down")):
+            result = await main.get_gold_ticker("alice")
+        self.assertEqual(result, {"available": False, "source": main.GOLD_TICKER_SOURCE})
+
+    async def test_ticker_caches_within_ttl(self):
+        payload = {"available": True, "price": 4330.5}
+        with patch.object(main, "fetch_gold_ticker", return_value=payload) as fetch:
+            first = await main.get_gold_ticker("alice")
+            second = await main.get_gold_ticker("bob")
+        fetch.assert_called_once_with()
+        self.assertEqual(first, payload)
+        self.assertEqual(second, payload)
+
+    def test_fetch_gold_ticker_parses_yahoo_meta(self):
+        body = json.dumps({
+            "chart": {"result": [{"meta": {
+                "regularMarketPrice": 4330.5,
+                "chartPreviousClose": 4300.0,
+                "regularMarketTime": 1796958000,
+            }}]},
+        }).encode("utf-8")
+
+        class Response:
+            def __enter__(self):
+                return io.BytesIO(body)
+
+            def __exit__(self, *args):
+                return False
+
+        captured = {}
+
+        def fake_urlopen(request, timeout):
+            captured["url"] = request.full_url
+            captured["user_agent"] = request.get_header("User-agent")
+            captured["timeout"] = timeout
+            return Response()
+
+        with patch.object(main.urllib.request, "urlopen", fake_urlopen):
+            result = main.fetch_gold_ticker()
+
+        self.assertIn("query1.finance.yahoo.com/v8/finance/chart/GC=F", captured["url"])
+        self.assertIn("range=1d", captured["url"])
+        self.assertIn("interval=1m", captured["url"])
+        self.assertIn("Mozilla/5.0", captured["user_agent"])
+        self.assertEqual(captured["timeout"], 5)
+        self.assertEqual(result, {
+            "available": True,
+            "price": 4330.5,
+            "change": 30.5,
+            "change_pct": 0.7093,
+            "quote_time": "2026-12-11T10:00:00+07:00",
+            "source": main.GOLD_TICKER_SOURCE,
+        })
+
+    def test_fetch_gold_ticker_rejects_malformed_payload(self):
+        class Response:
+            def __enter__(self):
+                return io.BytesIO(b'{"chart": {"result": []}}')
+
+            def __exit__(self, *args):
+                return False
+
+        with patch.object(main.urllib.request, "urlopen", return_value=Response()):
+            with self.assertRaises(ValueError):
+                main.fetch_gold_ticker()
+
+
 if __name__ == "__main__":
     unittest.main()
