@@ -30,6 +30,8 @@ if (typeof window !== "undefined" && !window.__chatToastAlertPatched) {
 }
 
 let socket = null;
+let inboxSocket = null;
+let inboxReconnectTimer = null;
 let currentUsername = "";
 let currentTargetUser = "";
 let currentRoom = "";
@@ -62,6 +64,31 @@ let perspectiveRefreshTimer = null;
 const onlineUsers = new Set();
 let activeCall = null;
 let pendingCallInvite = null;
+let callInviteTimer = null;
+let callRingTimer = null;
+// STUN giúp hai máy tìm đường trực tiếp; TURN dự phòng (OpenRelay công khai,
+// giới hạn băng thông/thông lượng và có thể chậm) cứu các mạng NAT chặt
+// (4G, Wi-Fi công ty/trường) nơi đường trực tiếp không qua được.
+const CALL_ICE_SERVERS = [
+    { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302", "stun:stun.cloudflare.com:3478"] },
+    {
+        urls: [
+            "turn:openrelay.metered.ca:80",
+            "turn:openrelay.metered.ca:443",
+            "turns:openrelay.metered.ca:443?transport=tcp",
+        ],
+        username: "openrelayproject",
+        credential: "openrelayproject",
+    },
+];
+const CALL_RING_TIMEOUT_MS = 45000;
+
+function clearCallTimers() {
+    if (callInviteTimer) clearTimeout(callInviteTimer);
+    if (callRingTimer) clearTimeout(callRingTimer);
+    callInviteTimer = null;
+    callRingTimer = null;
+}
 
 const loginScreen = document.getElementById("login-screen");
 const chatScreen = document.getElementById("chat-screen");
@@ -426,6 +453,7 @@ function setAuthenticated(username, token, isAdmin, newRefreshToken = "") {
     if (adminLink) adminLink.classList.toggle("hidden", !isAdmin);
     loginScreen.classList.add("hidden");
     chatScreen.classList.remove("hidden");
+    connectInboxSocket();
     loadUsersList();
     loadGroupsList();
     loadChatState();
@@ -434,12 +462,50 @@ function setAuthenticated(username, token, isAdmin, newRefreshToken = "") {
     startGoldTicker();
 }
 
+function connectInboxSocket() {
+    if (!currentUsername || !accessToken) return;
+    if (inboxSocket && inboxSocket.readyState <= WebSocket.OPEN) return;
+    const username = currentUsername;
+    const endpoint = `${WS_BASE}/${encodeURIComponent(`inbox_${username}`)}/${encodeURIComponent(username)}`;
+    const channel = new WebSocket(endpoint, [`bearer.${accessToken}`, "chat"]);
+    inboxSocket = channel;
+    const heartbeat = setInterval(() => {
+        if (channel.readyState === WebSocket.OPEN) {
+            channel.send(JSON.stringify({ type: "ping" }));
+        }
+    }, 25000);
+    channel.onmessage = (event) => {
+        let data;
+        try {
+            data = JSON.parse(event.data);
+        } catch {
+            return;
+        }
+        if (data.type === "call_signal") handleCallSignal(data);
+    };
+    channel.onclose = () => {
+        clearInterval(heartbeat);
+        if (inboxSocket === channel) inboxSocket = null;
+        if (currentUsername === username && accessToken) {
+            if (inboxReconnectTimer) clearTimeout(inboxReconnectTimer);
+            inboxReconnectTimer = setTimeout(connectInboxSocket, 3000);
+        }
+    };
+}
+
 function showLogin() {
     chatScreen.classList.add("hidden");
     loginScreen.classList.remove("hidden");
 }
 
 function signOut(reload = true) {
+    if (inboxReconnectTimer) clearTimeout(inboxReconnectTimer);
+    inboxReconnectTimer = null;
+    if (inboxSocket) {
+        const channel = inboxSocket;
+        inboxSocket = null;
+        channel.close();
+    }
     closeCamera();
     finishVideoCall();
     resetMusicSyncSession(true);
@@ -1018,11 +1084,23 @@ function updateVideoCallButton() {
 }
 
 function sendCallSignal(action, callId, details = {}) {
-    if (socket?.readyState !== WebSocket.OPEN || !currentRoom || !callId) return false;
-    socket.send(JSON.stringify({
+    const channel = socket?.readyState === WebSocket.OPEN
+        ? socket
+        : inboxSocket?.readyState === WebSocket.OPEN
+            ? inboxSocket
+            : null;
+    if (!channel || !callId) return false;
+    const callRoom = activeCall?.id === callId
+        ? activeCall.room
+        : pendingCallInvite?.call_id === callId
+            ? pendingCallInvite.room
+            : currentRoom;
+    if (!callRoom) return false;
+    channel.send(JSON.stringify({
         type: "call_signal",
         action,
         call_id: callId,
+        room: callRoom,
         ...details,
     }));
     return true;
@@ -1062,7 +1140,16 @@ function setCallLocalStream(stream, isScreenShare = false) {
 function renderCallStatus() {
     if (!activeCall) return;
     const others = [...activeCall.participants].filter((name) => name !== currentUsername);
-    setCallStatus(others.length ? `Đang gọi cùng ${others.join(", ")}` : "Đang chờ người khác tham gia...");
+    if (!others.length) {
+        setCallStatus("Đang chờ người khác tham gia...");
+        return;
+    }
+    const connected = others.filter(
+        (name) => activeCall.peers.get(name)?.pc.connectionState === "connected",
+    );
+    setCallStatus(connected.length
+        ? `Đang gọi cùng ${connected.join(", ")}`
+        : `Đang kết nối với ${others.join(", ")}...`);
 }
 
 function closeCallPeer(username) {
@@ -1084,19 +1171,28 @@ function createCallPeer(username) {
     const existing = activeCall.peers.get(username);
     if (existing) return existing;
 
-    const pc = new RTCPeerConnection({
-        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
-    });
+    const pc = new RTCPeerConnection({ iceServers: CALL_ICE_SERVERS });
     const videoStream = activeCall.screenStream || activeCall.localStream;
     for (const track of videoStream.getVideoTracks()) pc.addTrack(track, videoStream);
     for (const track of activeCall.localStream.getAudioTracks()) {
         pc.addTrack(track, activeCall.localStream);
     }
+    // Thiếu camera/mic vẫn phải nhận được hình/tiếng của phía kia.
+    if (!videoStream.getVideoTracks().length) pc.addTransceiver("video", { direction: "recvonly" });
+    if (!activeCall.localStream.getAudioTracks().length) pc.addTransceiver("audio", { direction: "recvonly" });
 
     const remoteStream = new MediaStream();
     const { tile, video } = createCallVideoTile(username);
     video.srcObject = remoteStream;
-    const peer = { pc, stream: remoteStream, tile, video, pendingCandidates: [] };
+    const peer = {
+        pc, stream: remoteStream, tile, video,
+        pendingCandidates: activeCall.earlyCandidates.get(username) || [],
+        makingOffer: false,
+        ignoreOffer: false,
+        iceRestarted: false,
+        disconnectTimer: null,
+    };
+    activeCall.earlyCandidates.delete(username);
     activeCall.peers.set(username, peer);
     pc.onicecandidate = (event) => {
         if (event.candidate) {
@@ -1124,10 +1220,25 @@ function createCallPeer(username) {
     };
     pc.onconnectionstatechange = () => {
         if (!activeCall || !activeCall.peers.has(username)) return;
-        if (pc.connectionState === "failed") {
-            setCallStatus(`Không kết nối được với ${username}. Hãy thử cùng Wi-Fi hoặc cấu hình TURN.`);
-        } else if (pc.connectionState === "connected") {
+        if (pc.connectionState === "connected") {
+            peer.iceRestarted = false;
+            if (peer.disconnectTimer) clearTimeout(peer.disconnectTimer);
+            peer.disconnectTimer = null;
             renderCallStatus();
+        } else if (pc.connectionState === "disconnected") {
+            setCallStatus(`Kết nối với ${username} đang chập chờn, đang thử lại...`);
+            if (!peer.disconnectTimer) {
+                peer.disconnectTimer = setTimeout(() => {
+                    peer.disconnectTimer = null;
+                    if (pc.connectionState === "disconnected") void restartCallIce(username);
+                }, 5000);
+            }
+        } else if (pc.connectionState === "failed") {
+            if (!peer.iceRestarted) {
+                void restartCallIce(username);
+            } else {
+                setCallStatus(`Không kết nối được hình/tiếng với ${username}. Mạng của một trong hai bên đang chặn cuộc gọi — hãy thử đổi Wi-Fi/4G rồi gọi lại.`);
+            }
         }
     };
     return peer;
@@ -1139,15 +1250,33 @@ async function flushCallCandidates(peer) {
     }
 }
 
-async function createCallOffer(username) {
+async function createCallOffer(username, iceRestart = false) {
     const peer = createCallPeer(username);
-    const offer = await peer.pc.createOffer();
-    await peer.pc.setLocalDescription(offer);
-    if (!sendCallSignal("offer", activeCall?.id, {
-        target: username,
-        description: peer.pc.localDescription,
-    })) {
-        throw new Error("Mất kết nối chat; không gửi được lời mời kết nối video.");
+    if (peer.makingOffer || peer.pc.signalingState !== "stable") return;
+    peer.makingOffer = true;
+    try {
+        const offer = await peer.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+        await peer.pc.setLocalDescription(offer);
+        if (!sendCallSignal("offer", activeCall?.id, {
+            target: username,
+            description: peer.pc.localDescription,
+        })) {
+            throw new Error("Mất kết nối chat; không gửi được lời mời kết nối video.");
+        }
+    } finally {
+        peer.makingOffer = false;
+    }
+}
+
+async function restartCallIce(username) {
+    const peer = activeCall?.peers.get(username);
+    if (!peer || peer.iceRestarted) return;
+    peer.iceRestarted = true;
+    setCallStatus(`Đang kết nối lại với ${username}...`);
+    try {
+        await createCallOffer(username, true);
+    } catch (error) {
+        console.error("Không thể khởi động lại ICE:", error);
     }
 }
 
@@ -1155,13 +1284,20 @@ async function handleCallSignal(data) {
     if (data.sender === currentUsername) return;
 
     if (data.action === "invite") {
+        // Lời mời được phát cả trong phòng lẫn tới mọi phòng người nhận
+        // đang mở, nên bản trùng của cùng cuộc gọi phải bỏ qua, không từ chối.
+        if (activeCall?.id === data.call_id || pendingCallInvite?.call_id === data.call_id) return;
         if (activeCall || pendingCallInvite) {
-            sendCallSignal("reject", data.call_id);
+            sendCallSignal("reject", data.call_id, { room: data.room || currentRoom });
             return;
         }
-        pendingCallInvite = { ...data, room: currentRoom };
+        pendingCallInvite = { ...data, room: data.room || currentRoom };
+        clearCallTimers();
+        callRingTimer = setTimeout(() => {
+            if (pendingCallInvite?.call_id === data.call_id) rejectVideoCall();
+        }, CALL_RING_TIMEOUT_MS);
         updateVideoCallButton();
-        if (callTitle) callTitle.textContent = currentRoom.startsWith("group_") ? "Cuộc gọi nhóm" : "Cuộc gọi video";
+        if (callTitle) callTitle.textContent = pendingCallInvite.room.startsWith("group_") ? "Cuộc gọi nhóm" : "Cuộc gọi video";
         if (callIncomingText) callIncomingText.textContent = `${data.sender} đang mời bạn tham gia cuộc gọi video.`;
         callIncoming?.classList.remove("hidden");
         callVideoGrid?.classList.add("hidden");
@@ -1174,16 +1310,27 @@ async function handleCallSignal(data) {
 
     if (data.action === "reject") {
         if (activeCall?.id === data.call_id) {
+            clearCallTimers();
+            const others = [...activeCall.participants].filter((name) => name !== currentUsername);
             setCallStatus(`${data.sender} đã từ chối cuộc gọi.`);
+            if (!others.length) callCloseButton?.classList.remove("hidden");
         }
         return;
     }
     if (data.action === "peer_left") {
-        if (activeCall?.id === data.call_id) closeCallPeer(data.sender);
+        if (activeCall?.id === data.call_id) {
+            closeCallPeer(data.sender);
+            const others = [...activeCall.participants].filter((name) => name !== currentUsername);
+            if (!others.length) {
+                setCallStatus(`${data.sender} đã rời cuộc gọi.`);
+                callCloseButton?.classList.remove("hidden");
+            }
+        }
         return;
     }
     if (data.action === "join") {
         if (!activeCall || activeCall.id !== data.call_id || data.sender === currentUsername) return;
+        clearCallTimers();
         activeCall.participants.add(data.sender);
         renderCallStatus();
         try {
@@ -1201,6 +1348,13 @@ async function handleCallSignal(data) {
     try {
         if (data.action === "offer") {
             const peer = createCallPeer(data.sender);
+            // Hai bên cùng gửi offer (glare): bên "lịch sự" (tên nhỏ hơn)
+            // nhường bằng rollback, bên còn lại bỏ qua offer trùng.
+            const polite = currentUsername < data.sender;
+            const collision = peer.makingOffer || peer.pc.signalingState !== "stable";
+            peer.ignoreOffer = !polite && collision;
+            if (peer.ignoreOffer) return;
+            if (collision) await peer.pc.setLocalDescription({ type: "rollback" });
             await peer.pc.setRemoteDescription(data.description);
             await flushCallCandidates(peer);
             const answer = await peer.pc.createAnswer();
@@ -1216,9 +1370,16 @@ async function handleCallSignal(data) {
             await flushCallCandidates(peer);
         } else if (data.action === "ice") {
             const peer = activeCall.peers.get(data.sender);
-            if (!peer) return;
-            if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(data.candidate);
-            else peer.pendingCandidates.push(data.candidate);
+            if (!peer) {
+                // Candidate tới trước cả offer: giữ lại, đừng đánh rơi.
+                const queued = activeCall.earlyCandidates.get(data.sender) || [];
+                queued.push(data.candidate);
+                activeCall.earlyCandidates.set(data.sender, queued);
+                return;
+            }
+            if (peer.pc.remoteDescription) {
+                await peer.pc.addIceCandidate(data.candidate).catch(() => {});
+            } else peer.pendingCandidates.push(data.candidate);
         }
     } catch (error) {
         console.error("Không thể xử lý tín hiệu cuộc gọi:", error);
@@ -1233,10 +1394,25 @@ async function acquireCallMedia() {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
         throw new Error("Trình duyệt yêu cầu HTTPS để dùng camera/micro trên thiết bị khác. Hãy mở trang bằng HTTPS.");
     }
-    return navigator.mediaDevices.getUserMedia({
-        audio: true,
-        video: { width: { ideal: 1280 }, height: { ideal: 720 } },
-    });
+    const video = { width: { ideal: 1280 }, height: { ideal: 720 } };
+    try {
+        return await navigator.mediaDevices.getUserMedia({ audio: true, video });
+    } catch (error) {
+        // Thiếu camera hoặc mic không được làm hỏng cả cuộc gọi:
+        // hạ xuống chỉ tiếng, rồi chỉ hình.
+        if (error.name === "NotAllowedError") {
+            throw new Error("Bạn chưa cấp quyền camera/micro cho trang này. Hãy bấm biểu tượng khóa trên thanh địa chỉ, cho phép Camera và Micro rồi gọi lại.");
+        }
+        try {
+            return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        } catch {
+            try {
+                return await navigator.mediaDevices.getUserMedia({ audio: false, video });
+            } catch {
+                throw new Error("Không tìm thấy camera hoặc micro khả dụng trên thiết bị này.");
+            }
+        }
+    }
 }
 
 function prepareActiveCall(callId, initiator, localStream) {
@@ -1248,6 +1424,7 @@ function prepareActiveCall(callId, initiator, localStream) {
         screenStream: null,
         localTile: null,
         peers: new Map(),
+        earlyCandidates: new Map(),
         participants: new Set([currentUsername]),
     };
     callIncoming?.classList.add("hidden");
@@ -1258,12 +1435,16 @@ function prepareActiveCall(callId, initiator, localStream) {
     if (callTitle) callTitle.textContent = currentRoom.startsWith("group_") ? "Cuộc gọi nhóm" : "Cuộc gọi video";
     setCallLocalStream(localStream);
     if (callMicButton) {
-        callMicButton.textContent = "🎙️ Tắt mic";
-        callMicButton.setAttribute("aria-pressed", "true");
+        const hasMic = localStream.getAudioTracks().length > 0;
+        callMicButton.disabled = !hasMic;
+        callMicButton.textContent = hasMic ? "🎙️ Tắt mic" : "🔇 Không có mic";
+        callMicButton.setAttribute("aria-pressed", String(hasMic));
     }
     if (callCameraButton) {
-        callCameraButton.textContent = "📷 Tắt camera";
-        callCameraButton.setAttribute("aria-pressed", "true");
+        const hasCamera = localStream.getVideoTracks().length > 0;
+        callCameraButton.disabled = !hasCamera;
+        callCameraButton.textContent = hasCamera ? "📷 Tắt camera" : "🚫 Không có camera";
+        callCameraButton.setAttribute("aria-pressed", String(hasCamera));
     }
     if (callScreenButton) {
         callScreenButton.textContent = "🖥️ Chia sẻ màn hình";
@@ -1290,12 +1471,21 @@ async function startVideoCall() {
                 .map((value) => value.toString(16).padStart(2, "0"))
                 .join(""));
         prepareActiveCall(callId, currentUsername, localStream);
-        if (!sendCallSignal("invite", callId)) {
+        if (!sendCallSignal("invite", callId, { target: currentTargetUser || undefined })) {
             finishVideoCall(false);
             alert("Không gửi được lời mời. Hãy kết nối lại chat rồi thử lại.");
             return;
         }
         setCallStatus("Đang mời thành viên trong cuộc trò chuyện...");
+        clearCallTimers();
+        callInviteTimer = setTimeout(() => {
+            if (!activeCall || activeCall.id !== callId) return;
+            const others = [...activeCall.participants].filter((name) => name !== currentUsername);
+            if (!others.length) {
+                setCallStatus("Không ai bắt máy. Hãy thử gọi lại sau.");
+                callCloseButton?.classList.remove("hidden");
+            }
+        }, CALL_RING_TIMEOUT_MS);
     } catch (error) {
         if (localStream && activeCall?.localStream !== localStream) {
             localStream.getTracks().forEach((track) => track.stop());
@@ -1307,7 +1497,40 @@ async function startVideoCall() {
 
 async function acceptVideoCall() {
     const invite = pendingCallInvite;
-    if (!invite || invite.room !== currentRoom || socket?.readyState !== WebSocket.OPEN) return;
+    if (!invite) return;
+    clearCallTimers();
+    if (invite.room !== currentRoom) {
+        // Lời mời tới khi đang mở phòng khác: chuyển đúng cuộc trò chuyện
+        // trước (giữ lại lời mời, tránh finishVideoCall gửi reject hộ).
+        pendingCallInvite = null;
+        try {
+            if (invite.room.startsWith("group_")) {
+                const group = groups.find((item) => item.id === invite.room);
+                if (!group) throw new Error("Không tìm thấy nhóm của cuộc gọi này.");
+                await switchGroupChat(group);
+            } else {
+                await switchPrivateChat(invite.sender);
+            }
+            const deadline = Date.now() + 10000;
+            while (
+                (currentRoom !== invite.room || socket?.readyState !== WebSocket.OPEN)
+                && Date.now() < deadline
+            ) {
+                await new Promise((resolve) => setTimeout(resolve, 200));
+            }
+            if (currentRoom !== invite.room || socket?.readyState !== WebSocket.OPEN) {
+                throw new Error("Không kết nối được tới cuộc trò chuyện của cuộc gọi.");
+            }
+        } catch (error) {
+            console.error("Không thể chuyển tới phòng cuộc gọi:", error);
+            setCallStatus(error.message || "Không thể tham gia cuộc gọi.");
+            callOverlay?.classList.add("hidden");
+            updateVideoCallButton();
+            return;
+        }
+        pendingCallInvite = invite;
+    }
+    if (socket?.readyState !== WebSocket.OPEN) return;
     let localStream = null;
     try {
         localStream = await acquireCallMedia();
@@ -1330,6 +1553,7 @@ async function acceptVideoCall() {
 }
 
 function rejectVideoCall() {
+    clearCallTimers();
     if (pendingCallInvite) sendCallSignal("reject", pendingCallInvite.call_id);
     pendingCallInvite = null;
     callOverlay?.classList.add("hidden");
@@ -1338,6 +1562,7 @@ function rejectVideoCall() {
 }
 
 function finishVideoCall(notify = true) {
+    clearCallTimers();
     const call = activeCall;
     if (notify && call && call.room === currentRoom) sendCallSignal("leave", call.id);
     if (notify && pendingCallInvite?.room === currentRoom) {
@@ -1345,7 +1570,10 @@ function finishVideoCall(notify = true) {
     }
     activeCall = null;
     if (call) {
-        for (const peer of call.peers.values()) peer.pc.close();
+        for (const peer of call.peers.values()) {
+            if (peer.disconnectTimer) clearTimeout(peer.disconnectTimer);
+            peer.pc.close();
+        }
         for (const track of call.localStream.getTracks()) track.stop();
         for (const track of call.screenStream?.getTracks() || []) track.stop();
     }
@@ -1387,6 +1615,7 @@ async function toggleCallScreenShare() {
             callScreenButton.setAttribute("aria-pressed", "true");
         }
         if (callCameraButton) callCameraButton.disabled = true;
+        if (callScreenButton) callScreenButton.disabled = false;
         screenTrack.addEventListener("ended", stopCallScreenShare, { once: true });
         setCallStatus("Đang chia sẻ màn hình.");
     } catch (error) {
@@ -1416,7 +1645,9 @@ function stopCallScreenShare() {
         callScreenButton.textContent = "🖥️ Chia sẻ màn hình";
         callScreenButton.setAttribute("aria-pressed", "false");
     }
-    if (callCameraButton) callCameraButton.disabled = false;
+    if (callCameraButton) {
+        callCameraButton.disabled = !call.localStream.getVideoTracks().length;
+    }
     renderCallStatus();
 }
 
@@ -6073,8 +6304,25 @@ const goldDashboardOpenLink = document.getElementById("gold-dashboard-open-link"
 let goldTickerTimer = null;
 let goldDashboardLoaded = false;
 
+// Địa chỉ dashboard vàng: ưu tiên GOLD_DASHBOARD_URL do backend cấp qua
+// GET /api/config (khi triển khai lên máy chủ, dashboard ở domain riêng).
+// Chưa cấu hình (chạy local) thì suy từ hostname hiện tại + cổng 8501
+// như trước, chạy cả localhost lẫn máy khác trong LAN.
+let configuredGoldDashboardUrl = "";
+const goldDashboardConfigPromise = fetch(`${API_URL}/config`)
+    .then((response) => (response.ok ? response.json() : null))
+    .then((data) => {
+        if (data && typeof data.gold_dashboard_url === "string") {
+            configuredGoldDashboardUrl = data.gold_dashboard_url.trim().replace(/\/+$/, "");
+        }
+        if (goldDashboardOpenLink) goldDashboardOpenLink.href = goldDashboardUrl(false);
+    })
+    .catch(() => { /* Không lấy được cấu hình: giữ logic hostname:8501. */ });
+
 function goldDashboardUrl(embed) {
-    // Suy từ hostname hiện tại để chạy cả localhost lẫn máy khác trong LAN.
+    if (configuredGoldDashboardUrl) {
+        return `${configuredGoldDashboardUrl}/${embed ? "?embed=true" : ""}`;
+    }
     const host = location.hostname || "localhost";
     return `${location.protocol}//${host}:8501/${embed ? "?embed=true" : ""}`;
 }
@@ -6127,16 +6375,20 @@ function stopGoldTicker() {
     goldTickerTimer = null;
 }
 
-function openGoldDashboard() {
+async function openGoldDashboard() {
     if (!goldDashboard) return;
     goldDashboard.classList.remove("hidden");
     railGoldDashboardButton?.classList.add("active");
     railChatButton?.classList.remove("active");
     if (!goldDashboardLoaded && goldDashboardFrame) {
         // Lazy: chỉ tải Streamlit khi người dùng mở bảng giá lần đầu.
+        // Chờ cấu hình /api/config để dùng đúng domain khi đã triển khai.
         goldDashboardLoading?.classList.remove("hidden");
-        goldDashboardFrame.src = goldDashboardUrl(true);
-        goldDashboardLoaded = true;
+        await goldDashboardConfigPromise;
+        if (!goldDashboardLoaded) {
+            goldDashboardFrame.src = goldDashboardUrl(true);
+            goldDashboardLoaded = true;
+        }
     }
 }
 
@@ -6151,9 +6403,10 @@ goldTicker?.addEventListener("click", openGoldDashboard);
 railGoldDashboardButton?.addEventListener("click", openGoldDashboard);
 railChatButton?.addEventListener("click", closeGoldDashboard);
 goldDashboardBackButton?.addEventListener("click", closeGoldDashboard);
-goldDashboardReloadButton?.addEventListener("click", () => {
+goldDashboardReloadButton?.addEventListener("click", async () => {
     if (!goldDashboardFrame) return;
     goldDashboardLoading?.classList.remove("hidden");
+    await goldDashboardConfigPromise;
     goldDashboardFrame.src = goldDashboardUrl(true);
     goldDashboardLoaded = true;
 });

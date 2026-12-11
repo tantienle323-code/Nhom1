@@ -1021,6 +1021,10 @@ def private_room_id(username_a: str, username_b: str) -> str:
 
 
 async def is_room_member(room: str, username: str) -> bool:
+    if room == f"inbox_{username}":
+        # Kênh riêng luôn mở sau đăng nhập để nhận lời mời gọi khi người
+        # dùng chưa mở cuộc trò chuyện nào; chỉ chính chủ vào được.
+        return True
     if room == GOLD_SIGNALS_ROOM:
         # Phòng tín hiệu giá vàng là phòng công khai: mọi tài khoản đã đăng ký
         # đều vào được (endpoint WebSocket còn kiểm tra tài khoản tồn tại).
@@ -1039,6 +1043,17 @@ async def is_room_member(room: str, username: str) -> bool:
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể kết nối cơ sở dữ liệu.") from exc
     return any(private_room_id(username, user["username"]) == room for user in users)
+
+
+@app.get("/api/config")
+async def public_config():
+    """Cấu hình công khai cho frontend (không chứa secret).
+
+    GOLD_DASHBOARD_URL: địa chỉ public của dashboard giá vàng khi triển
+    khai lên máy chủ (vd https://gold-community-gold.onrender.com).
+    Để trống khi chạy local — frontend tự suy hostname:8501 như cũ.
+    """
+    return {"gold_dashboard_url": os.getenv("GOLD_DASHBOARD_URL", "").strip()}
 
 
 @app.get("/api/health")
@@ -2801,6 +2816,28 @@ class ConnectionManager:
             except (WebSocketDisconnect, WebSocketDisconnected, RuntimeError):
                 await self.disconnect(room, username, connection)
 
+    async def send_to_user_anywhere(self, username: str, message_data: dict) -> bool:
+        """Gửi tới mọi kết nối của một người dùng ở bất kỳ phòng nào.
+
+        Dùng cho lời mời gọi: người nhận thường không mở sẵn đúng cuộc
+        trò chuyện, nếu chỉ broadcast trong phòng thì họ không bao giờ
+        thấy cuộc gọi đến.
+        """
+        async with self._lock:
+            connections = [
+                (room, connection)
+                for room, room_users in self.rooms.items()
+                for connection in room_users.get(username, set())
+            ]
+        sent = False
+        for room, connection in connections:
+            try:
+                await connection.send_json(message_data)
+                sent = True
+            except (WebSocketDisconnect, WebSocketDisconnected, RuntimeError):
+                await self.disconnect(room, username, connection)
+        return sent
+
     async def online_users(self, room: str) -> list[str]:
         async with self._lock:
             return list(self.rooms.get(room, {}))
@@ -3834,18 +3871,61 @@ async def websocket_endpoint(
                     await send_socket_error(websocket, "Mã cuộc gọi không hợp lệ.")
                     continue
 
+                # Người nhận lời mời có thể đang ở phòng khác: client gửi
+                # kèm phòng của cuộc gọi để reject/join vẫn tới đúng phiên.
+                # Chỉ chấp nhận phòng khác khi phiên gọi thật sự tồn tại ở đó
+                # và người gửi thuộc phòng đó (kiểm tra ở từng action).
+                call_room = room
+                stated_room = data.get("room")
+                if (
+                    action != "invite"
+                    and isinstance(stated_room, str)
+                    and stated_room != room
+                    and len(stated_room) <= 100
+                    and await call_manager.exists(stated_room, call_id)
+                    and await is_room_member(stated_room, username)
+                ):
+                    call_room = stated_room
+
                 if action == "invite":
                     if not await call_manager.start(room, call_id, username):
                         await send_socket_error(websocket, "Cuộc gọi này đã được tạo.")
                         continue
-                    await manager.broadcast_to_room(room, {
+                    invite_event = {
                         "type": "call_signal",
                         "action": "invite",
                         "call_id": call_id,
                         "sender": username,
-                    })
+                        "room": room,
+                    }
+                    await manager.broadcast_to_room(room, invite_event)
+                    # Phát thêm tới người nhận ở bất kỳ phòng nào họ đang mở,
+                    # nếu không họ chỉ thấy cuộc gọi khi mở đúng cuộc trò chuyện.
+                    invite_targets: set[str] = set()
+                    target = data.get("target")
+                    if (
+                        isinstance(target, str)
+                        and re.fullmatch(r"[A-Za-z0-9_.-]{3,30}", target)
+                        and target != username
+                        and room == "chat_" + "_".join(sorted([username, target]))
+                    ):
+                        invite_targets.add(target)
+                    elif room.startswith("group_"):
+                        try:
+                            group = await database["groups"].find_one(
+                                {"_id": room}, {"members": 1}
+                            )
+                        except PyMongoError:
+                            group = None
+                        for member in (group or {}).get("members", []):
+                            if isinstance(member, str) and member != username:
+                                invite_targets.add(member)
+                    for invite_target in invite_targets:
+                        await manager.send_to_user_anywhere(
+                            invite_target, invite_event
+                        )
                 elif action == "join":
-                    joined, participants = await call_manager.join(room, call_id, username)
+                    joined, participants = await call_manager.join(call_room, call_id, username)
                     if not joined:
                         message = (
                             f"Cuộc gọi nhóm đã đủ {MAX_CALL_PARTICIPANTS} người."
@@ -3853,25 +3933,25 @@ async def websocket_endpoint(
                         )
                         await send_socket_error(websocket, message)
                         continue
-                    await manager.broadcast_to_room(room, {
+                    await manager.broadcast_to_room(call_room, {
                         "type": "call_signal",
                         "action": "join",
                         "call_id": call_id,
                         "sender": username,
                     })
                 elif action == "reject":
-                    if not await call_manager.exists(room, call_id):
+                    if not await call_manager.exists(call_room, call_id):
                         continue
-                    await manager.broadcast_to_room(room, {
+                    await manager.broadcast_to_room(call_room, {
                         "type": "call_signal",
                         "action": "reject",
                         "call_id": call_id,
                         "sender": username,
                     })
                 elif action == "leave":
-                    left, _ = await call_manager.leave(room, call_id, username)
+                    left, _ = await call_manager.leave(call_room, call_id, username)
                     if left:
-                        await manager.broadcast_to_room(room, {
+                        await manager.broadcast_to_room(call_room, {
                             "type": "call_signal",
                             "action": "peer_left",
                             "call_id": call_id,
@@ -3882,7 +3962,7 @@ async def websocket_endpoint(
                     if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{3,30}", target):
                         await send_socket_error(websocket, "Người nhận tín hiệu cuộc gọi không hợp lệ.")
                         continue
-                    if not await call_manager.can_signal(room, call_id, username, target):
+                    if not await call_manager.can_signal(call_room, call_id, username, target):
                         await send_socket_error(websocket, "Người tham gia không thuộc cuộc gọi này.")
                         continue
                     event = {
@@ -3935,8 +4015,11 @@ async def websocket_endpoint(
                             "sdpMid": candidate.get("sdpMid"),
                             "sdpMLineIndex": candidate.get("sdpMLineIndex"),
                         }
-                    if not await manager.send_to_user_in_room(room, target, event):
-                        await send_socket_error(websocket, "Người tham gia đã ngắt kết nối.")
+                    if not await manager.send_to_user_in_room(call_room, target, event):
+                        # Người nhận có thể vừa chuyển phòng; thử mọi kết nối
+                        # của họ trước khi báo ngắt kết nối.
+                        if not await manager.send_to_user_anywhere(target, event):
+                            await send_socket_error(websocket, "Người tham gia đã ngắt kết nối.")
             elif msg_type == "music_sync":
                 action = data.get("action")
                 if not isinstance(action, str) or action not in {"invite", "join", "decline", "state", "leave"}:

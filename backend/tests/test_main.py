@@ -1555,6 +1555,25 @@ class WebRTCCallManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await sessions.can_signal("group_room", call_id, "alice", "eve"))
         self.assertFalse(await sessions.can_signal("another_room", call_id, "alice", "bob"))
 
+    async def test_invite_reaches_user_opening_another_room(self):
+        # Người nhận lời mời thường không mở sẵn đúng cuộc trò chuyện:
+        # send_to_user_anywhere phải tới được kết nối của họ ở phòng khác.
+        manager = main.ConnectionManager()
+        sent = []
+
+        class FakeSocket:
+            async def send_json(self, event):
+                sent.append(event)
+
+        manager.rooms = {
+            "gold-signals": {"bob": {FakeSocket()}},
+            "chat_alice_bob": {"alice": {FakeSocket()}},
+        }
+        event = {"type": "call_signal", "action": "invite", "room": "chat_alice_bob"}
+        self.assertTrue(await manager.send_to_user_anywhere("bob", event))
+        self.assertEqual(sent, [event])
+        self.assertFalse(await manager.send_to_user_anywhere("carol", event))
+
     async def test_call_session_closes_after_last_participant_leaves(self):
         sessions = main.WebRTCCallManager()
         call_id = "d378c706-7979-48b2-8484-f2684333f989"
@@ -2564,6 +2583,26 @@ class GoldBotAutomationTests(unittest.IsolatedAsyncioTestCase):
         ):
             await main.run_gold_bot_checks(self._now(hour=9))
         self.assertEqual(self._bot_messages(), [])
+
+
+class PublicConfigTests(unittest.IsolatedAsyncioTestCase):
+    """GET /api/config: cấp GOLD_DASHBOARD_URL cho frontend, không lộ secret."""
+
+    async def test_config_empty_when_env_unset(self):
+        with patch.dict("os.environ", {}, clear=False):
+            import os
+            os.environ.pop("GOLD_DASHBOARD_URL", None)
+            self.assertEqual(await main.public_config(), {"gold_dashboard_url": ""})
+
+    async def test_config_returns_dashboard_url_from_env(self):
+        with patch.dict(
+            "os.environ",
+            {"GOLD_DASHBOARD_URL": " https://gold.example.com "},
+        ):
+            self.assertEqual(
+                await main.public_config(),
+                {"gold_dashboard_url": "https://gold.example.com"},
+            )
 
 
 if __name__ == "__main__":
