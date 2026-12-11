@@ -2039,5 +2039,173 @@ class GoldBotSignalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(upsert)
 
 
+class PollForwardMentionTests(unittest.IsolatedAsyncioTestCase):
+    """Bình chọn, chuyển tiếp tin nhắn và nhắc tên (@mention) — nâng cấp 11/12/2026."""
+
+    class FakeMessages:
+        def __init__(self):
+            self.docs = {}
+
+        async def insert_one(self, message):
+            message_id = main.ObjectId()
+            stored = dict(message)
+            stored["_id"] = message_id
+            self.docs[str(message_id)] = stored
+            return type("InsertResult", (), {"inserted_id": message_id})()
+
+        def _matches(self, doc, query):
+            for key, expected in query.items():
+                actual = doc.get(key)
+                if isinstance(expected, dict) and "$ne" in expected:
+                    if actual == expected["$ne"]:
+                        return False
+                elif str(actual) != str(expected):
+                    return False
+            return True
+
+        async def find_one(self, query, projection=None):
+            for doc in self.docs.values():
+                if self._matches(doc, query):
+                    return doc
+            return None
+
+        async def update_one(self, query, update):
+            for doc in self.docs.values():
+                if self._matches(doc, query):
+                    for path, value in update.get("$set", {}).items():
+                        target = doc
+                        parts = path.split(".")
+                        for part in parts[:-1]:
+                            target = target.setdefault(part, {})
+                        target[parts[-1]] = value
+                    return type("UpdateResult", (), {"matched_count": 1})()
+            return type("UpdateResult", (), {"matched_count": 0})()
+
+    def setUp(self):
+        self.messages = self.FakeMessages()
+        self.manager = type("Manager", (), {"broadcast_to_room": AsyncMock()})()
+        self.patches = [
+            patch.object(main, "message_collection", self.messages),
+            patch.object(main, "manager", self.manager),
+            patch.object(main, "is_room_member", AsyncMock(return_value=True)),
+            patch.object(main, "allow_chat_message", AsyncMock(return_value=True)),
+        ]
+        for item in self.patches:
+            item.start()
+        self.addCleanup(lambda: [item.stop() for item in self.patches])
+
+    def test_poll_schema_normalizes_and_rejects_duplicates(self):
+        poll = main.PollCreateSchema(question="  Vàng tăng hay giảm? ", options=[" Tăng ", "Giảm"])
+        self.assertEqual(poll.question, "Vàng tăng hay giảm?")
+        self.assertEqual(poll.options, ["Tăng", "Giảm"])
+        with self.assertRaises(ValidationError):
+            main.PollCreateSchema(question="?", options=["Tăng", "tăng"])
+        with self.assertRaises(ValidationError):
+            main.PollCreateSchema(question="?", options=["Chỉ một"])
+
+    def test_extract_mentions_dedupes_and_ignores_emails(self):
+        self.assertEqual(
+            main.extract_mentions("Chào @alice và @bob.smith, @alice xem giá chưa? mail a@alice.com"),
+            ["alice", "bob.smith"],
+        )
+        self.assertEqual(main.extract_mentions("không nhắc ai"), [])
+
+    async def test_create_vote_change_and_close_poll(self):
+        created = await main.create_poll(
+            "group_1",
+            main.PollCreateSchema(question="Phiên tới vàng?", options=["Tăng", "Giảm"]),
+            "alice",
+        )
+        self.assertEqual(created["poll"]["total_votes"], 0)
+        self.assertEqual(len(created["poll"]["options"]), 2)
+        self.manager.broadcast_to_room.assert_awaited()
+
+        voted = await main.vote_poll(
+            "group_1", created["_id"], main.PollVoteSchema(option_id="opt1"), "bob",
+        )
+        self.assertEqual(voted["poll"]["total_votes"], 1)
+        self.assertEqual(voted["poll"]["options"][0]["voters"], ["bob"])
+
+        changed = await main.vote_poll(
+            "group_1", created["_id"], main.PollVoteSchema(option_id="opt2"), "bob",
+        )
+        self.assertEqual(changed["poll"]["total_votes"], 1)
+        self.assertEqual(changed["poll"]["options"][1]["votes"], 1)
+
+        with self.assertRaises(HTTPException) as error:
+            await main.close_poll("group_1", created["_id"], "bob")
+        self.assertEqual(error.exception.status_code, 403)
+
+        closed = await main.close_poll("group_1", created["_id"], "alice")
+        self.assertTrue(closed["poll"]["closed"])
+        with self.assertRaises(HTTPException) as error:
+            await main.vote_poll(
+                "group_1", created["_id"], main.PollVoteSchema(option_id="opt1"), "carol",
+            )
+        self.assertEqual(error.exception.status_code, 409)
+
+    async def test_vote_rejects_unknown_option(self):
+        created = await main.create_poll(
+            "group_1",
+            main.PollCreateSchema(question="?", options=["A", "B"]),
+            "alice",
+        )
+        with self.assertRaises(HTTPException) as error:
+            await main.vote_poll(
+                "group_1", created["_id"], main.PollVoteSchema(option_id="opt9"), "bob",
+            )
+        self.assertEqual(error.exception.status_code, 400)
+
+    async def test_forward_message_copies_with_origin(self):
+        source_id = main.ObjectId()
+        self.messages.docs[str(source_id)] = {
+            "_id": source_id, "room": "group_1", "sender": "bob",
+            "content": "Giá SJC vừa tăng @alice", "is_deleted": False,
+        }
+        forwarded = await main.forward_message(
+            "group_1",
+            main.ForwardMessageSchema(message_id=str(source_id), target_room="gold-signals"),
+            "alice",
+        )
+        self.assertEqual(forwarded["room"], "gold-signals")
+        self.assertEqual(forwarded["sender"], "alice")
+        self.assertEqual(forwarded["forwarded_from"]["sender"], "bob")
+        self.assertEqual(forwarded["mentions"], ["alice"])
+        self.manager.broadcast_to_room.assert_awaited()
+
+    async def test_forward_rejects_same_room_and_polls(self):
+        with self.assertRaises(HTTPException) as error:
+            await main.forward_message(
+                "group_1",
+                main.ForwardMessageSchema(message_id=str(main.ObjectId()), target_room="group_1"),
+                "alice",
+            )
+        self.assertEqual(error.exception.status_code, 400)
+
+        poll_id = main.ObjectId()
+        self.messages.docs[str(poll_id)] = {
+            "_id": poll_id, "room": "group_1", "sender": "bob",
+            "content": "📊 Bình chọn", "is_deleted": False,
+            "poll": {"question": "?", "options": [], "votes": {}, "closed": False},
+        }
+        with self.assertRaises(HTTPException) as error:
+            await main.forward_message(
+                "group_1",
+                main.ForwardMessageSchema(message_id=str(poll_id), target_room="group_2"),
+                "alice",
+            )
+        self.assertEqual(error.exception.status_code, 400)
+
+    async def test_poll_requires_room_membership(self):
+        with patch.object(main, "is_room_member", AsyncMock(return_value=False)):
+            with self.assertRaises(HTTPException) as error:
+                await main.create_poll(
+                    "group_1",
+                    main.PollCreateSchema(question="?", options=["A", "B"]),
+                    "eve",
+                )
+        self.assertEqual(error.exception.status_code, 403)
+
+
 if __name__ == "__main__":
     unittest.main()
