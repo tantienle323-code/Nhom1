@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -59,6 +60,15 @@ GOLD_BOT_USERNAME = "goldbot"
 GOLD_BOT_DISPLAY_NAME = "Bot Giá Vàng"
 GOLD_SIGNALS_ROOM = "gold-signals"
 GOLD_SIGNAL_TYPES = {"price", "forecast", "alert"}
+# Ticker giá vàng trên thanh trên cùng của Chat (GET /api/gold/ticker):
+# lấy GC=F từ Yahoo Chart API giống src/live_price.py của app vàng,
+# cache trong bộ nhớ để nhiều người dùng không gọi Yahoo liên tục.
+GOLD_TICKER_SOURCE = "Yahoo Chart API (trễ ~10 phút)"
+GOLD_TICKER_CACHE_SECONDS = 30
+# Việt Nam không có giờ mùa hè nên UTC+7 cố định tương đương Asia/Bangkok,
+# tránh phụ thuộc gói tzdata của zoneinfo trên Windows.
+VN_TIMEZONE = timezone(timedelta(hours=7), "Asia/Bangkok")
+_gold_ticker_cache: dict = {"fetched_at": 0.0, "payload": None}
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "chat-app"
 UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -1152,6 +1162,71 @@ async def get_all_users(_: Annotated[str, Depends(get_current_username)]):
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể tải danh sách tài khoản.") from exc
     return [user["username"] for user in users]
+
+
+def fetch_gold_ticker() -> dict:
+    """Lấy giá vàng GC=F mới nhất từ Yahoo Chart API (đồng bộ, chạy trong threadpool).
+
+    Trả payload thành công; lỗi mạng/parse thì ném ngoại lệ để endpoint
+    chuyển thành {"available": False} — không bao giờ bịa số.
+    Tách riêng hàm này để test mock được.
+    """
+    params = urllib.parse.urlencode({"range": "1d", "interval": "1m"})
+    request = urllib.request.Request(
+        f"https://query1.finance.yahoo.com/v8/finance/chart/GC=F?{params}",
+        headers={
+            "Accept": "application/json",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/126.0.0.0 Safari/537.36"
+            ),
+        },
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        payload = json.load(response)
+
+    try:
+        meta = payload["chart"]["result"][0]["meta"]
+        price = meta["regularMarketPrice"]
+        previous_close = meta["chartPreviousClose"]
+        quote_epoch = meta["regularMarketTime"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("Yahoo Chart API trả về dữ liệu giá vàng không hợp lệ.") from exc
+
+    numbers = (price, previous_close, quote_epoch)
+    if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in numbers):
+        raise ValueError("Yahoo Chart API trả về dữ liệu giá vàng không hợp lệ.")
+    if not all(math.isfinite(value) for value in numbers) or price <= 0 or previous_close <= 0:
+        raise ValueError("Yahoo Chart API trả về dữ liệu giá vàng không hợp lệ.")
+
+    change = price - previous_close
+    quote_time = DateTime.fromtimestamp(quote_epoch, tz=timezone.utc).astimezone(VN_TIMEZONE)
+    return {
+        "available": True,
+        "price": round(float(price), 2),
+        "change": round(float(change), 2),
+        "change_pct": round(float(change) / float(previous_close) * 100, 4),
+        "quote_time": quote_time.isoformat(),
+        "source": GOLD_TICKER_SOURCE,
+    }
+
+
+@app.get("/api/gold/ticker")
+async def get_gold_ticker(_: Annotated[str, Depends(get_current_username)]):
+    """Giá vàng cho thanh ticker của Chat; lỗi nguồn giá vẫn trả HTTP 200 êm."""
+    now = time.monotonic()
+    cached = _gold_ticker_cache.get("payload")
+    if cached is not None and now - _gold_ticker_cache.get("fetched_at", 0.0) < GOLD_TICKER_CACHE_SECONDS:
+        return dict(cached)
+    try:
+        payload = await asyncio.to_thread(fetch_gold_ticker)
+    except Exception as exc:  # lỗi mạng/parse: hiện "chưa có dữ liệu", không sập API
+        logger.warning("Không lấy được giá vàng cho ticker (%s).", type(exc).__name__)
+        payload = {"available": False, "source": GOLD_TICKER_SOURCE}
+    _gold_ticker_cache["fetched_at"] = time.monotonic()
+    _gold_ticker_cache["payload"] = payload
+    return dict(payload)
 
 
 async def ensure_gold_bot_account() -> None:
