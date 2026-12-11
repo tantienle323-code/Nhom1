@@ -895,6 +895,7 @@ async function switchGroupChat(group) {
 }
 
 async function switchGoldRoom() {
+    if (typeof hideGoldSignalToast === "function") hideGoldSignalToast();
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = null;
     reconnectingRoom = "";
@@ -1947,6 +1948,14 @@ function connectWebSocket(room, username) {
                 body.replaceChildren();
                 appendTextWithMentions(body, data.new_content);
                 body.append(" (đã sửa)");
+            }
+        } else if (data.type === "gold_signal_alert") {
+            // Bot vừa đăng tín hiệu vào gold-signals: đang xem phòng đó thì
+            // tin tự hiện qua broadcast phòng, không cần toast làm phiền.
+            if (currentRoom !== GOLD_ROOM_ID) {
+                unreadCounts[GOLD_ROOM_ID] = (unreadCounts[GOLD_ROOM_ID] || 0) + 1;
+                renderGroupsList();
+                showGoldSignalToast(data.title);
             }
         } else if (data.type === "poll_update") {
             const message = document.getElementById(`msg-${data._id}`);
@@ -6150,6 +6159,109 @@ goldDashboardReloadButton?.addEventListener("click", () => {
 });
 goldDashboardFrame?.addEventListener("load", () => {
     goldDashboardLoading?.classList.add("hidden");
+});
+
+// ===== Phòng vàng tự sống: toast tín hiệu mới + bảng xếp hạng dự đoán =====
+const goldSignalToast = document.getElementById("gold-signal-toast");
+const goldSignalToastTitle = document.getElementById("gold-signal-toast-title");
+const railLeaderboardButton = document.getElementById("rail-leaderboard-btn");
+const leaderboardModal = document.getElementById("leaderboard-modal");
+const leaderboardList = document.getElementById("leaderboard-list");
+const leaderboardCloseButton = document.getElementById("leaderboard-close-btn");
+const leaderboardGotoRoomButton = document.getElementById("leaderboard-goto-room-btn");
+let goldSignalToastTimer = null;
+
+function hideGoldSignalToast() {
+    if (goldSignalToastTimer) clearTimeout(goldSignalToastTimer);
+    goldSignalToastTimer = null;
+    goldSignalToast?.classList.add("hidden");
+    goldSignalToast?.classList.remove("show");
+}
+
+function showGoldSignalToast(title) {
+    if (!goldSignalToast || currentRoom === GOLD_ROOM_ID) return;
+    if (goldSignalToastTitle) {
+        goldSignalToastTitle.textContent = title || "Tín hiệu giá vàng mới";
+    }
+    goldSignalToast.classList.remove("hidden");
+    // Ép reflow để hiệu ứng trượt vào chạy lại kể cả khi toast đang hiện.
+    void goldSignalToast.offsetWidth;
+    goldSignalToast.classList.add("show");
+    if (goldSignalToastTimer) clearTimeout(goldSignalToastTimer);
+    goldSignalToastTimer = setTimeout(hideGoldSignalToast, 9000);
+}
+
+goldSignalToast?.addEventListener("click", () => {
+    hideGoldSignalToast();
+    closeGoldDashboard();
+    switchGoldRoom();
+});
+
+function renderLeaderboard(rows) {
+    if (!leaderboardList) return;
+    leaderboardList.replaceChildren();
+    if (!rows.length) {
+        const empty = document.createElement("p");
+        empty.className = "leaderboard-empty";
+        empty.textContent = "Chưa ai có điểm. Hãy vào phòng Tín hiệu giá vàng bỏ phiếu dự đoán phiên tới để mở bảng!";
+        leaderboardList.append(empty);
+        return;
+    }
+    const medals = ["🥇", "🥈", "🥉"];
+    for (const row of rows) {
+        const item = document.createElement("div");
+        item.className = `leaderboard-row${row.username === currentUsername ? " is-me" : ""}`;
+        const rank = document.createElement("span");
+        rank.className = "leaderboard-rank";
+        rank.textContent = medals[row.rank - 1] || `#${row.rank}`;
+        const name = document.createElement("span");
+        name.className = "leaderboard-name";
+        name.textContent = row.username === currentUsername ? `${row.username} (bạn)` : row.username;
+        const stats = document.createElement("span");
+        stats.className = "leaderboard-stats";
+        stats.textContent = `đúng ${row.correct}/${row.total} · ${row.accuracy_pct}%`;
+        const points = document.createElement("strong");
+        points.className = "leaderboard-points";
+        points.textContent = `${row.points} điểm`;
+        item.append(rank, name, stats, points);
+        leaderboardList.append(item);
+    }
+}
+
+async function openLeaderboard() {
+    if (!leaderboardModal) return;
+    leaderboardModal.classList.remove("hidden");
+    if (leaderboardList) {
+        leaderboardList.replaceChildren();
+        const loading = document.createElement("p");
+        loading.className = "leaderboard-empty";
+        loading.textContent = "Đang tải bảng xếp hạng…";
+        leaderboardList.append(loading);
+    }
+    try {
+        const data = await apiFetch("/gold/leaderboard");
+        renderLeaderboard(Array.isArray(data.leaderboard) ? data.leaderboard : []);
+    } catch (error) {
+        if (leaderboardList) {
+            leaderboardList.replaceChildren();
+            const failed = document.createElement("p");
+            failed.className = "leaderboard-empty";
+            failed.textContent = error.message || "Không tải được bảng xếp hạng.";
+            leaderboardList.append(failed);
+        }
+    }
+}
+
+railLeaderboardButton?.addEventListener("click", openLeaderboard);
+leaderboardCloseButton?.addEventListener("click", () => leaderboardModal?.classList.add("hidden"));
+leaderboardModal?.addEventListener("click", (event) => {
+    if (event.target === leaderboardModal) leaderboardModal.classList.add("hidden");
+});
+leaderboardGotoRoomButton?.addEventListener("click", () => {
+    leaderboardModal?.classList.add("hidden");
+    hideGoldSignalToast();
+    closeGoldDashboard();
+    switchGoldRoom();
 });
 
 // Kiểm tra phiên đăng nhập hiện tại khi khởi chạy ứng dụng

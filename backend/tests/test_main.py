@@ -2298,5 +2298,273 @@ class GoldTickerTests(unittest.IsolatedAsyncioTestCase):
                 main.fetch_gold_ticker()
 
 
+class _FakeCursor:
+    def __init__(self, docs):
+        self._docs = docs
+
+    def sort(self, spec, direction=None):
+        if direction is not None:
+            keys = [(spec, direction)]
+        else:
+            keys = spec if isinstance(spec, list) else [(spec, 1)]
+        for key, direction in reversed(keys):
+            self._docs.sort(key=lambda doc: doc.get(key), reverse=direction < 0)
+        return self
+
+    def limit(self, count):
+        self._docs = self._docs[:count]
+        return self
+
+    async def to_list(self, length):
+        return self._docs[:length]
+
+
+class _FakeCollection:
+    """MongoDB giả tối giản: đủ insert/find/update/delete cho bot tự động."""
+
+    def __init__(self):
+        self.docs = {}
+
+    @staticmethod
+    def _matches(doc, query):
+        for key, expected in query.items():
+            actual = doc.get(key)
+            if isinstance(expected, dict):
+                for operator, value in expected.items():
+                    if operator == "$ne" and actual == value:
+                        return False
+                    if operator == "$lt" and not (actual is not None and actual < value):
+                        return False
+            elif actual != expected:
+                return False
+        return True
+
+    async def insert_one(self, doc):
+        import copy
+
+        stored = copy.deepcopy(doc)
+        stored.setdefault("_id", main.ObjectId())
+        if stored["_id"] in self.docs:
+            raise main.DuplicateKeyError("duplicate")
+        self.docs[stored["_id"]] = stored
+        result = AsyncMock()
+        result.inserted_id = stored["_id"]
+        return result
+
+    async def find_one(self, query, projection=None):
+        import copy
+
+        for doc in self.docs.values():
+            if self._matches(doc, query):
+                return copy.deepcopy(doc)
+        return None
+
+    def find(self, query=None, projection=None):
+        import copy
+
+        return _FakeCursor([
+            copy.deepcopy(doc) for doc in self.docs.values()
+            if self._matches(doc, query or {})
+        ])
+
+    async def update_one(self, query, update, upsert=False):
+        result = AsyncMock()
+        result.matched_count = 0
+        result.modified_count = 0
+        result.upserted_id = None
+        target = None
+        for doc in self.docs.values():
+            if self._matches(doc, query):
+                target = doc
+                break
+        if target is None:
+            if not upsert:
+                return result
+            target = {
+                key: value for key, value in query.items()
+                if not isinstance(value, dict)
+            }
+            target.setdefault("_id", main.ObjectId())
+            self.docs[target["_id"]] = target
+            result.upserted_id = target["_id"]
+        else:
+            result.matched_count = 1
+        for key, value in (update.get("$set") or {}).items():
+            parts = key.split(".")
+            node = target
+            for part in parts[:-1]:
+                node = node.setdefault(part, {})
+            node[parts[-1]] = value
+        for key, value in (update.get("$inc") or {}).items():
+            target[key] = target.get(key, 0) + value
+        result.modified_count = 1
+        return result
+
+    async def delete_one(self, query):
+        for doc_id, doc in list(self.docs.items()):
+            if self._matches(doc, query):
+                del self.docs[doc_id]
+                break
+
+
+class GoldBotAutomationTests(unittest.IsolatedAsyncioTestCase):
+    """Bot tự sống: cảnh báo ngưỡng, bản tin sáng, chốt sổ dự đoán, leaderboard."""
+
+    def setUp(self):
+        self.messages = _FakeCollection()
+        self.state = _FakeCollection()
+        self.scores = _FakeCollection()
+        self.room_broadcasts = []
+        self.all_broadcasts = []
+        outer = self
+
+        class Manager:
+            async def broadcast_to_room(self, room, data):
+                outer.room_broadcasts.append((room, data))
+
+            async def broadcast_to_all(self, data):
+                outer.all_broadcasts.append(data)
+
+        self._patches = [
+            patch.object(main, "message_collection", self.messages),
+            patch.object(main, "gold_bot_state_collection", self.state),
+            patch.object(main, "gold_prediction_score_collection", self.scores),
+            patch.object(main, "manager", Manager()),
+            patch.object(main, "ensure_gold_bot_account", AsyncMock()),
+        ]
+        for item in self._patches:
+            item.start()
+        self.addCleanup(lambda: [item.stop() for item in self._patches])
+
+    def _ticker(self, change_pct):
+        price = 3700.0
+        return {
+            "available": True,
+            "price": price,
+            "change": round(price * change_pct / 100, 2),
+            "change_pct": change_pct,
+            "quote_time": "2026-12-11T09:55:00+07:00",
+            "source": main.GOLD_TICKER_SOURCE,
+        }
+
+    def _now(self, day=11, hour=10, minute=0):
+        return main.DateTime(2026, 12, day, hour, minute, tzinfo=main.VN_TIMEZONE)
+
+    def _bot_messages(self):
+        return [doc for doc in self.messages.docs.values() if doc.get("sender") == "goldbot"]
+
+    def test_threshold_and_direction_rules(self):
+        self.assertEqual(main.gold_alert_level(0.99), 0)
+        self.assertEqual(main.gold_alert_level(1.0), 1)
+        self.assertEqual(main.gold_alert_level(-2.7), 2)
+        self.assertEqual(main.gold_direction_from_change_pct(0.11), "up")
+        self.assertEqual(main.gold_direction_from_change_pct(0.1), "flat")
+        self.assertEqual(main.gold_direction_from_change_pct(-0.1), "flat")
+        self.assertEqual(main.gold_direction_from_change_pct(-0.5), "down")
+
+    async def test_price_alert_posts_once_per_threshold_per_day(self):
+        self.assertTrue(await main.check_gold_price_alert(self._ticker(1.2), self._now()))
+        self.assertFalse(await main.check_gold_price_alert(self._ticker(1.5), self._now()))
+        self.assertTrue(await main.check_gold_price_alert(self._ticker(2.1), self._now()))
+        # Chiều ngược lại là ngưỡng riêng.
+        self.assertTrue(await main.check_gold_price_alert(self._ticker(-1.3), self._now()))
+        # Ngày mới được báo lại.
+        self.assertTrue(await main.check_gold_price_alert(self._ticker(1.2), self._now(day=12)))
+        alerts = [m for m in self._bot_messages() if m["signal_type"] == "alert"]
+        self.assertEqual(len(alerts), 4)
+        self.assertIn("tăng 1%", alerts[0]["title"])
+        self.assertIn("không phải lời khuyên đầu tư", alerts[0]["content"])
+        # Toast: mỗi tin bot đều phát sự kiện gold_signal_alert toàn cục.
+        self.assertEqual(len(self.all_broadcasts), 4)
+        self.assertTrue(all(e["type"] == "gold_signal_alert" for e in self.all_broadcasts))
+
+    async def test_price_alert_jump_over_thresholds_posts_single_message(self):
+        self.assertTrue(await main.check_gold_price_alert(self._ticker(2.3), self._now()))
+        self.assertFalse(await main.check_gold_price_alert(self._ticker(1.4), self._now()))
+        self.assertEqual(len(self._bot_messages()), 1)
+        self.assertIn("tăng 2%", self._bot_messages()[0]["title"])
+
+    async def test_morning_brief_and_daily_poll_once_per_day(self):
+        # Trước 8h chưa đăng.
+        self.assertFalse(await main.maybe_post_morning_brief(self._ticker(0.5), self._now(hour=7)))
+        # Sau 8h đăng bù một lần: bản tin + bình chọn của bot.
+        self.assertTrue(await main.maybe_post_morning_brief(self._ticker(0.5), self._now(hour=9)))
+        self.assertFalse(await main.maybe_post_morning_brief(self._ticker(0.6), self._now(hour=10)))
+        messages = self._bot_messages()
+        self.assertEqual(len(messages), 2)
+        poll_message = next(m for m in messages if m.get("poll"))
+        self.assertEqual(poll_message["poll"]["created_by"], "goldbot")
+        self.assertEqual(
+            [o["text"] for o in poll_message["poll"]["options"]],
+            ["Tăng", "Giảm", "Đi ngang"],
+        )
+        state = self.state.docs["daily_poll:2026-12-11"]
+        self.assertEqual(state["message_id"], str(poll_message["_id"]))
+        self.assertFalse(state["settled"])
+
+    async def test_morning_brief_without_catchup_only_in_window(self):
+        with patch.object(main, "GOLD_BOT_MORNING_CATCHUP", False):
+            self.assertFalse(
+                await main.maybe_post_morning_brief(self._ticker(0.5), self._now(hour=9))
+            )
+            self.assertTrue(
+                await main.maybe_post_morning_brief(
+                    self._ticker(0.5), self._now(hour=8, minute=5)
+                )
+            )
+
+    async def test_settlement_awards_points_and_closes_poll(self):
+        await main.maybe_post_morning_brief(self._ticker(0.5), self._now(hour=9))
+        poll_message = next(m for m in self._bot_messages() if m.get("poll"))
+        stored = self.messages.docs[poll_message["_id"]]
+        import hashlib
+
+        for username, option_id in (("alice", "opt1"), ("bob", "opt2"), ("carol", "opt1")):
+            key = hashlib.sha256(username.encode()).hexdigest()
+            stored["poll"]["votes"][key] = {"username": username, "option_id": option_id}
+        # Sáng hôm sau giá tăng 0,5% → Tăng đúng, alice + carol được 10 điểm.
+        settled = await main.settle_pending_daily_gold_polls(
+            self._ticker(0.5), self._now(day=12, hour=8)
+        )
+        self.assertEqual(settled, 1)
+        self.assertEqual(self.scores.docs["alice"]["points"], 10)
+        self.assertEqual(self.scores.docs["alice"]["correct"], 1)
+        self.assertEqual(self.scores.docs["bob"]["points"], 0)
+        self.assertEqual(self.scores.docs["bob"]["total"], 1)
+        self.assertTrue(stored["poll"]["closed"])
+        summary = self._bot_messages()[-1]
+        self.assertIn("Kết quả dự đoán", summary["title"])
+        self.assertIn("2/3 người đoán đúng", summary["content"])
+        # Chốt lại lần nữa không cộng điểm trùng.
+        settled = await main.settle_pending_daily_gold_polls(
+            self._ticker(0.5), self._now(day=13, hour=8)
+        )
+        self.assertEqual(settled, 0)
+        self.assertEqual(self.scores.docs["alice"]["points"], 10)
+
+    async def test_leaderboard_api_orders_by_points(self):
+        for username, points, correct, total in (
+            ("bob", 20, 2, 4), ("alice", 30, 3, 4), ("carol", 20, 1, 2),
+        ):
+            await self.scores.insert_one({
+                "_id": username, "username": username,
+                "points": points, "correct": correct, "total": total,
+            })
+        result = await main.gold_leaderboard("alice")
+        rows = result["leaderboard"]
+        self.assertEqual([row["username"] for row in rows], ["alice", "bob", "carol"])
+        self.assertEqual(rows[0]["rank"], 1)
+        self.assertEqual(rows[0]["accuracy_pct"], 75.0)
+        self.assertEqual(result["rules"]["points_per_correct"], 10)
+
+    async def test_run_checks_skips_when_price_unavailable(self):
+        with patch.object(
+            main, "get_gold_ticker_payload",
+            AsyncMock(return_value={"available": False, "source": main.GOLD_TICKER_SOURCE}),
+        ):
+            await main.run_gold_bot_checks(self._now(hour=9))
+        self.assertEqual(self._bot_messages(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

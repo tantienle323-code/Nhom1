@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime as DateTime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
@@ -69,6 +69,35 @@ GOLD_TICKER_CACHE_SECONDS = 30
 # tránh phụ thuộc gói tzdata của zoneinfo trên Windows.
 VN_TIMEZONE = timezone(timedelta(hours=7), "Asia/Bangkok")
 _gold_ticker_cache: dict = {"fetched_at": 0.0, "payload": None}
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+
+
+# Bot tự sống trong phòng gold-signals: cảnh báo biến động theo ngưỡng,
+# bản tin sáng + bình chọn dự đoán hằng ngày, chốt sổ cộng điểm.
+# Tắt/mở và nhịp kiểm tra cấu hình qua biến môi trường GOLD_BOT_*.
+GOLD_BOT_AUTOMATION_ENABLED = _env_bool("GOLD_BOT_AUTOMATION_ENABLED", True)
+GOLD_BOT_ALERT_INTERVAL_SECONDS = max(10, _env_int("GOLD_BOT_ALERT_INTERVAL_SECONDS", 300))
+GOLD_BOT_MORNING_BRIEF_TIME = os.getenv("GOLD_BOT_MORNING_BRIEF_TIME", "08:00").strip() or "08:00"
+GOLD_BOT_MORNING_CATCHUP = _env_bool("GOLD_BOT_MORNING_CATCHUP", True)
+GOLD_DAILY_POLL_QUESTION = "Phiên tới giá vàng tăng hay giảm?"
+GOLD_DAILY_POLL_OPTIONS = (("up", "Tăng"), ("down", "Giảm"), ("flat", "Đi ngang"))
+GOLD_PREDICTION_POINTS = 10
+GOLD_DIRECTION_THRESHOLD_PCT = 0.1
+gold_bot_state_collection = database["gold_bot_state"]
+gold_prediction_score_collection = database["gold_prediction_scores"]
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "chat-app"
 UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -92,6 +121,7 @@ if ADMIN_PASSWORD and (len(ADMIN_PASSWORD) < 8 or len(ADMIN_PASSWORD.encode("utf
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    automation_task = None
     try:
         await user_collection.create_index("username", unique=True)
         await user_collection.create_index("phone", unique=True, sparse=True)
@@ -118,7 +148,20 @@ async def lifespan(_: FastAPI):
     except PyMongoError:
         logger.exception("Could not initialize the database.")
         raise
-    yield
+    if GOLD_BOT_AUTOMATION_ENABLED:
+        automation_task = asyncio.create_task(gold_bot_automation_loop())
+        logger.info(
+            "Gold bot automation started (check every %ss, morning brief %s VN).",
+            GOLD_BOT_ALERT_INTERVAL_SECONDS,
+            GOLD_BOT_MORNING_BRIEF_TIME,
+        )
+    try:
+        yield
+    finally:
+        if automation_task is not None:
+            automation_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await automation_task
 
 
 app = FastAPI(title="Realtime Chat", lifespan=lifespan)
@@ -1212,9 +1255,11 @@ def fetch_gold_ticker() -> dict:
     }
 
 
-@app.get("/api/gold/ticker")
-async def get_gold_ticker(_: Annotated[str, Depends(get_current_username)]):
-    """Giá vàng cho thanh ticker của Chat; lỗi nguồn giá vẫn trả HTTP 200 êm."""
+async def get_gold_ticker_payload() -> dict:
+    """Giá vàng GC=F có cache 30s, dùng chung cho ticker và bot tự động.
+
+    Lỗi nguồn giá trả {"available": False} êm, không bao giờ bịa số.
+    """
     now = time.monotonic()
     cached = _gold_ticker_cache.get("payload")
     if cached is not None and now - _gold_ticker_cache.get("fetched_at", 0.0) < GOLD_TICKER_CACHE_SECONDS:
@@ -1227,6 +1272,12 @@ async def get_gold_ticker(_: Annotated[str, Depends(get_current_username)]):
     _gold_ticker_cache["fetched_at"] = time.monotonic()
     _gold_ticker_cache["payload"] = payload
     return dict(payload)
+
+
+@app.get("/api/gold/ticker")
+async def get_gold_ticker(_: Annotated[str, Depends(get_current_username)]):
+    """Giá vàng cho thanh ticker của Chat; lỗi nguồn giá vẫn trả HTTP 200 êm."""
+    return await get_gold_ticker_payload()
 
 
 async def ensure_gold_bot_account() -> None:
@@ -1269,6 +1320,405 @@ async def ensure_gold_bot_account() -> None:
         raise HTTPException(status_code=503, detail="Không thể khởi tạo bot giá vàng.") from exc
 
 
+async def post_gold_bot_message(
+    title: str,
+    body: str,
+    signal_type: str = "alert",
+    source: str = "gold-bot",
+    poll: dict | None = None,
+    content: str | None = None,
+) -> dict:
+    """Đăng một tin của Bot Giá Vàng vào gold-signals và phát realtime.
+
+    Ngoài broadcast trong phòng, còn phát sự kiện nhẹ "gold_signal_alert"
+    tới mọi kết nối đang online ở phòng khác để frontend hiện toast.
+    """
+    await ensure_gold_bot_account()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    message = {
+        "type": "chat",
+        "room": GOLD_SIGNALS_ROOM,
+        "sender": GOLD_BOT_USERNAME,
+        "content": content if content is not None else body,
+        "title": title,
+        "signal_type": signal_type,
+        "source": source,
+        "is_bot": True,
+        "timestamp": now.astimezone(VN_TIMEZONE).strftime("%H:%M"),
+        "created_at": now,
+        "is_edited": False,
+        "is_deleted": False,
+        "is_pinned": False,
+        "delivered_to": [],
+        "read_by": {},
+        "reactions": {},
+    }
+    if poll is not None:
+        message["poll"] = poll
+    try:
+        result = await message_collection.insert_one(message)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể lưu tín hiệu giá vàng.") from exc
+    message["_id"] = result.inserted_id
+    present_message(message)
+    await manager.broadcast_to_room(GOLD_SIGNALS_ROOM, message)
+    broadcast_to_all = getattr(manager, "broadcast_to_all", None)
+    if broadcast_to_all is not None:
+        await broadcast_to_all({
+            "type": "gold_signal_alert",
+            "room": GOLD_SIGNALS_ROOM,
+            "title": title,
+            "message_id": message["_id"],
+        })
+    return message
+
+
+async def _claim_gold_bot_event(event_id: str, doc: dict | None = None) -> bool:
+    """Giành quyền đăng một sự kiện bot đúng một lần (chống trùng khi restart).
+
+    _id duy nhất theo sự kiện/ngày nên insert trùng khóa = đã có người đăng.
+    """
+    try:
+        await gold_bot_state_collection.insert_one({
+            "_id": event_id,
+            "created_at": datetime.datetime.now(datetime.timezone.utc),
+            **(doc or {}),
+        })
+        return True
+    except DuplicateKeyError:
+        return False
+
+
+async def _release_gold_bot_event(event_id: str) -> None:
+    with suppress(PyMongoError):
+        await gold_bot_state_collection.delete_one({"_id": event_id})
+
+
+def _format_gold_price(ticker: dict) -> str:
+    return f"${ticker['price']:,.2f}/oz"
+
+
+def _format_gold_change(ticker: dict) -> str:
+    return f"{ticker['change']:+,.2f} USD ({ticker['change_pct']:+.2f}%)"
+
+
+def _gold_quote_clock(ticker: dict) -> str:
+    try:
+        quote_time = DateTime.fromisoformat(str(ticker.get("quote_time", "")))
+    except ValueError:
+        return ""
+    return quote_time.astimezone(VN_TIMEZONE).strftime("%H:%M %d/%m/%Y")
+
+
+def gold_alert_level(change_pct: float) -> int:
+    """Ngưỡng nguyên % đã chạm: 1.0–1.99% → 1, 2.0–2.99% → 2, ..."""
+    if not isinstance(change_pct, (int, float)) or not math.isfinite(change_pct):
+        return 0
+    return int(abs(change_pct))
+
+
+async def check_gold_price_alert(ticker: dict, now_vn: DateTime | None = None) -> bool:
+    """Cảnh báo khi |thay đổi %| chạm ngưỡng nguyên mới trong ngày.
+
+    Mỗi ngưỡng mỗi chiều chỉ báo một lần/ngày (claim trong MongoDB).
+    Giá nhảy vọt qua nhiều ngưỡng giữa hai lần kiểm tra thì chỉ đăng một
+    tin cho ngưỡng cao nhất và đánh dấu các ngưỡng thấp hơn đã báo.
+    """
+    if not ticker.get("available"):
+        return False
+    change_pct = float(ticker["change_pct"])
+    level = gold_alert_level(change_pct)
+    if level < 1:
+        return False
+    now_vn = now_vn or DateTime.now(VN_TIMEZONE)
+    direction = "up" if change_pct > 0 else "down"
+    date_key = now_vn.date().isoformat()
+    claimed_highest = False
+    for threshold in range(1, level + 1):
+        claimed = await _claim_gold_bot_event(
+            f"alert:{date_key}:{direction}:{threshold}",
+            {"kind": "price_alert", "date": date_key, "direction": direction,
+             "threshold": threshold},
+        )
+        if threshold == level:
+            claimed_highest = claimed
+    if not claimed_highest:
+        return False
+    direction_text = "tăng" if direction == "up" else "giảm"
+    arrow = "▲" if direction == "up" else "▼"
+    title = f"{arrow} Vàng {direction_text} {level}% trong phiên"
+    quote_clock = _gold_quote_clock(ticker)
+    body = (
+        f"Giá GC=F {_format_gold_price(ticker)}, {_format_gold_change(ticker)} "
+        f"so với đóng cửa phiên trước"
+        + (f", báo giá lúc {quote_clock} (giờ VN)" if quote_clock else "")
+        + ". Nguồn: Yahoo Chart API (có thể trễ ~10 phút so với sàn). "
+        "Thông tin tham khảo, không phải lời khuyên đầu tư."
+    )
+    try:
+        await post_gold_bot_message(title, body, signal_type="alert", source="gold-bot-auto")
+    except Exception:
+        await _release_gold_bot_event(f"alert:{date_key}:{direction}:{level}")
+        raise
+    return True
+
+
+def parse_morning_brief_time(value: str) -> datetime_time:
+    try:
+        hour, minute = value.strip().split(":", 1)
+        return datetime_time(hour=int(hour), minute=int(minute))
+    except (ValueError, AttributeError):
+        logger.warning("GOLD_BOT_MORNING_BRIEF_TIME không hợp lệ (%r), dùng 08:00.", value)
+        return datetime_time(hour=8, minute=0)
+
+
+def gold_direction_from_change_pct(change_pct: float) -> str:
+    """Quy tắc chốt sổ: > +0,1% là tăng, < -0,1% là giảm, còn lại đi ngang."""
+    if change_pct > GOLD_DIRECTION_THRESHOLD_PCT:
+        return "up"
+    if change_pct < -GOLD_DIRECTION_THRESHOLD_PCT:
+        return "down"
+    return "flat"
+
+
+async def get_gold_leaderboard(limit: int = 20) -> list[dict]:
+    cursor = (
+        gold_prediction_score_collection.find({})
+        .sort([("points", -1), ("correct", -1), ("username", 1)])
+        .limit(limit)
+    )
+    rows = await cursor.to_list(length=limit)
+    leaderboard = []
+    for index, row in enumerate(rows, start=1):
+        total = int(row.get("total", 0))
+        correct = int(row.get("correct", 0))
+        leaderboard.append({
+            "rank": index,
+            "username": row.get("username", ""),
+            "points": int(row.get("points", 0)),
+            "correct": correct,
+            "total": total,
+            "accuracy_pct": round(correct / total * 100, 1) if total else 0.0,
+        })
+    return leaderboard
+
+
+@app.get("/api/gold/leaderboard")
+async def gold_leaderboard(_: Annotated[str, Depends(get_current_username)]):
+    """Bảng xếp hạng trò chơi dự đoán giá vàng hằng ngày (top 20)."""
+    try:
+        leaderboard = await get_gold_leaderboard(limit=20)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải bảng xếp hạng.") from exc
+    return {
+        "leaderboard": leaderboard,
+        "rules": {
+            "points_per_correct": GOLD_PREDICTION_POINTS,
+            "direction_threshold_pct": GOLD_DIRECTION_THRESHOLD_PCT,
+            "description": (
+                "Mỗi sáng bot mở bình chọn dự đoán phiên tới. Khi chốt sổ, "
+                "thay đổi trên +0,1% tính là Tăng, dưới -0,1% là Giảm, "
+                "còn lại là Đi ngang. Đoán đúng được +10 điểm."
+            ),
+        },
+    }
+
+
+async def settle_daily_gold_poll(state: dict, ticker: dict, now_vn: DateTime) -> bool:
+    """Chốt sổ một bình chọn hằng ngày: đóng poll, cộng điểm, đăng tổng kết."""
+    change_pct = float(ticker["change_pct"])
+    actual = gold_direction_from_change_pct(change_pct)
+    # Giành quyền chốt sổ nguyên tử: chỉ một lần chạy được cộng điểm.
+    result = await gold_bot_state_collection.update_one(
+        {"_id": state["_id"], "settled": {"$ne": True}},
+        {"$set": {
+            "settled": True,
+            "settled_at": datetime.datetime.now(datetime.timezone.utc),
+            "actual_direction": actual,
+            "actual_change_pct": change_pct,
+        }},
+    )
+    if not getattr(result, "matched_count", 0):
+        return False
+
+    message = None
+    message_id = state.get("message_id", "")
+    if ObjectId.is_valid(str(message_id)):
+        message = await message_collection.find_one({
+            "_id": ObjectId(str(message_id)), "room": GOLD_SIGNALS_ROOM,
+        })
+    option_direction = {
+        option_id: direction
+        for direction, option_id in (state.get("options") or {}).items()
+    }
+    votes = []
+    if message and isinstance(message.get("poll"), dict):
+        raw_votes = message["poll"].get("votes") or {}
+        votes = [
+            vote for vote in raw_votes.values()
+            if isinstance(vote, dict) and vote.get("username") and vote.get("option_id")
+        ]
+    correct_count = 0
+    for vote in votes:
+        is_correct = option_direction.get(vote["option_id"]) == actual
+        correct_count += int(is_correct)
+        await gold_prediction_score_collection.update_one(
+            {"_id": vote["username"]},
+            {
+                "$inc": {
+                    "points": GOLD_PREDICTION_POINTS if is_correct else 0,
+                    "correct": 1 if is_correct else 0,
+                    "total": 1,
+                },
+                "$set": {
+                    "username": vote["username"],
+                    "updated_at": datetime.datetime.now(datetime.timezone.utc),
+                },
+            },
+            upsert=True,
+        )
+    if message:
+        await message_collection.update_one(
+            {"_id": message["_id"]}, {"$set": {"poll.closed": True}}
+        )
+        updated = await message_collection.find_one({"_id": message["_id"]})
+        presented = present_poll((updated or message).get("poll"))
+        await manager.broadcast_to_room(GOLD_SIGNALS_ROOM, {
+            "type": "poll_update", "_id": str(message["_id"]), "poll": presented,
+        })
+
+    actual_text = dict(GOLD_DAILY_POLL_OPTIONS)[actual]
+    leaderboard = await get_gold_leaderboard(limit=3)
+    top_text = ""
+    if leaderboard:
+        medals = ("🥇", "🥈", "🥉")
+        top_text = " Top 3 hiện tại: " + " · ".join(
+            f"{medals[i]} {row['username']} ({row['points']} điểm)"
+            for i, row in enumerate(leaderboard)
+        ) + "."
+    title = f"🏆 Kết quả dự đoán {state.get('date', '')}: {actual_text}"
+    body = (
+        f"Phiên vừa chốt: giá GC=F {_format_gold_price(ticker)}, "
+        f"{_format_gold_change(ticker)} so với đóng cửa phiên trước — "
+        f"tính là {actual_text} (quy tắc: trên +0,1% Tăng, dưới -0,1% Giảm, "
+        f"còn lại Đi ngang). {correct_count}/{len(votes)} người đoán đúng, "
+        f"mỗi người đúng được +{GOLD_PREDICTION_POINTS} điểm.{top_text} "
+        "Bấm nút Bảng xếp hạng ở cột trái để xem toàn bộ thứ hạng."
+    )
+    await post_gold_bot_message(title, body, signal_type="forecast", source="gold-bot-auto")
+    return True
+
+
+async def settle_pending_daily_gold_polls(ticker: dict, now_vn: DateTime) -> int:
+    """Chốt mọi bình chọn hằng ngày của các ngày trước chưa chốt sổ."""
+    today = now_vn.date().isoformat()
+    cursor = gold_bot_state_collection.find(
+        {"kind": "daily_poll", "settled": {"$ne": True}, "date": {"$lt": today}}
+    ).sort("date", 1)
+    pending = await cursor.to_list(length=30)
+    settled = 0
+    for state in pending:
+        if await settle_daily_gold_poll(state, ticker, now_vn):
+            settled += 1
+    return settled
+
+
+async def maybe_post_morning_brief(ticker: dict, now_vn: DateTime | None = None) -> bool:
+    """Bản tin sáng + bình chọn dự đoán, đúng một lần mỗi ngày (giờ VN).
+
+    Backend khởi động sau giờ bản tin vẫn đăng bù một lần trong ngày
+    (tắt bằng GOLD_BOT_MORNING_CATCHUP=false, khi đó chỉ đăng trong
+    10 phút đầu sau giờ hẹn).
+    """
+    if not ticker.get("available"):
+        return False
+    now_vn = now_vn or DateTime.now(VN_TIMEZONE)
+    brief_time = parse_morning_brief_time(GOLD_BOT_MORNING_BRIEF_TIME)
+    if now_vn.time() < brief_time:
+        return False
+    if not GOLD_BOT_MORNING_CATCHUP:
+        brief_moment = DateTime.combine(now_vn.date(), brief_time, tzinfo=VN_TIMEZONE)
+        if now_vn >= brief_moment + timedelta(minutes=10):
+            return False
+    date_key = now_vn.date().isoformat()
+    if not await _claim_gold_bot_event(
+        f"morning:{date_key}", {"kind": "morning_brief", "date": date_key}
+    ):
+        return False
+    try:
+        await settle_pending_daily_gold_polls(ticker, now_vn)
+        direction_text = dict(GOLD_DAILY_POLL_OPTIONS)[
+            gold_direction_from_change_pct(float(ticker["change_pct"]))
+        ]
+        title = f"☀️ Bản tin sáng {now_vn.strftime('%d/%m/%Y')}"
+        body = (
+            f"Chào buổi sáng cả nhà! Giá vàng GC=F hiện {_format_gold_price(ticker)}, "
+            f"{_format_gold_change(ticker)} so với đóng cửa phiên trước "
+            f"(xu hướng phiên vừa qua: {direction_text}). "
+            "Mời mọi người thảo luận và bỏ phiếu dự đoán phiên tới ngay bên dưới — "
+            f"đoán đúng được +{GOLD_PREDICTION_POINTS} điểm lên bảng xếp hạng. "
+            "Nguồn: Yahoo Chart API (có thể trễ ~10 phút). "
+            "Thông tin tham khảo, không phải lời khuyên đầu tư."
+        )
+        await post_gold_bot_message(title, body, signal_type="price", source="gold-bot-auto")
+        poll = {
+            "question": GOLD_DAILY_POLL_QUESTION,
+            "options": [
+                {"id": f"opt{index + 1}", "text": text}
+                for index, (_, text) in enumerate(GOLD_DAILY_POLL_OPTIONS)
+            ],
+            "votes": {},
+            "closed": False,
+            "created_by": GOLD_BOT_USERNAME,
+        }
+        poll_message = await post_gold_bot_message(
+            f"📊 {GOLD_DAILY_POLL_QUESTION}",
+            "Bỏ phiếu dự đoán phiên tới: Tăng, Giảm hay Đi ngang? "
+            "Chốt sổ vào bản tin sáng ngày mai.",
+            signal_type="forecast",
+            source="gold-bot-auto",
+            poll=poll,
+            content=f"📊 Bình chọn: {GOLD_DAILY_POLL_QUESTION}",
+        )
+        await _claim_gold_bot_event(f"daily_poll:{date_key}", {
+            "kind": "daily_poll",
+            "date": date_key,
+            "message_id": poll_message["_id"],
+            "options": {
+                direction: f"opt{index + 1}"
+                for index, (direction, _) in enumerate(GOLD_DAILY_POLL_OPTIONS)
+            },
+            "settled": False,
+        })
+    except Exception:
+        await _release_gold_bot_event(f"morning:{date_key}")
+        raise
+    return True
+
+
+async def run_gold_bot_checks(now_vn: DateTime | None = None) -> None:
+    """Một vòng kiểm tra của bot tự động (tách riêng để test gọi trực tiếp)."""
+    ticker = await get_gold_ticker_payload()
+    if not ticker.get("available"):
+        return
+    now_vn = now_vn or DateTime.now(VN_TIMEZONE)
+    await check_gold_price_alert(ticker, now_vn)
+    await maybe_post_morning_brief(ticker, now_vn)
+
+
+async def gold_bot_automation_loop() -> None:
+    """Tác vụ nền giữ phòng gold-signals tự sống, không cần mở dashboard."""
+    while True:
+        try:
+            await ensure_gold_bot_account()
+            await run_gold_bot_checks()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Gold bot automation check failed; will retry next cycle.")
+        await asyncio.sleep(GOLD_BOT_ALERT_INTERVAL_SECONDS)
+
+
 @app.post("/api/bot/gold-signal")
 async def receive_gold_signal(data: GoldSignalSchema, request: Request):
     """Nhận tín hiệu từ ứng dụng giá vàng và đăng vào phòng gold-signals.
@@ -1289,33 +1739,9 @@ async def receive_gold_signal(data: GoldSignalSchema, request: Request):
         raise HTTPException(status_code=401, detail="Bot secret không hợp lệ.")
     if data.room != GOLD_SIGNALS_ROOM:
         raise HTTPException(status_code=400, detail="Bot chỉ được đăng vào phòng gold-signals.")
-    await ensure_gold_bot_account()
-    now = datetime.datetime.now(datetime.timezone.utc)
-    message = {
-        "type": "chat",
-        "room": GOLD_SIGNALS_ROOM,
-        "sender": GOLD_BOT_USERNAME,
-        "content": data.body,
-        "title": data.title,
-        "signal_type": data.type,
-        "source": data.source,
-        "is_bot": True,
-        "timestamp": now.strftime("%H:%M"),
-        "created_at": now,
-        "is_edited": False,
-        "is_deleted": False,
-        "is_pinned": False,
-        "delivered_to": [],
-        "read_by": {},
-    }
-    try:
-        result = await message_collection.insert_one(message)
-    except PyMongoError as exc:
-        raise HTTPException(status_code=503, detail="Không thể lưu tín hiệu giá vàng.") from exc
-    message["_id"] = str(result.inserted_id)
-    message["created_at"] = now.isoformat()
-    message["reactions"] = []
-    await manager.broadcast_to_room(GOLD_SIGNALS_ROOM, message)
+    message = await post_gold_bot_message(
+        data.title, data.body, signal_type=data.type, source=data.source
+    )
     return {"ok": True, "message_id": message["_id"]}
 
 
@@ -2351,6 +2777,25 @@ class ConnectionManager:
                 for connection in user_connections
             ]
         for username, connection in connections:
+            try:
+                await connection.send_json(message_data)
+            except (WebSocketDisconnect, WebSocketDisconnected, RuntimeError):
+                await self.disconnect(room, username, connection)
+
+    async def broadcast_to_all(self, message_data: dict):
+        """Phát một sự kiện nhẹ tới mọi kết nối đang online ở bất kỳ phòng nào.
+
+        Dùng cho toast tín hiệu vàng: người đang ở phòng khác vẫn biết
+        Bot Giá Vàng vừa đăng tin mới trong gold-signals.
+        """
+        async with self._lock:
+            connections = [
+                (room, username, connection)
+                for room, room_users in self.rooms.items()
+                for username, user_connections in room_users.items()
+                for connection in user_connections
+            ]
+        for room, username, connection in connections:
             try:
                 await connection.send_json(message_data)
             except (WebSocketDisconnect, WebSocketDisconnected, RuntimeError):

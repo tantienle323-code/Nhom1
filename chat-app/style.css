@@ -3441,3 +3441,68 @@ html[data-theme="light"] .gold-ticker-value.is-down { color: #c62f3b; }
     .gold-ticker-source { display: none; }
     .gold-dashboard-heading strong { font-size: 13.5px; }
 }
+
+/* ---------- Phòng vàng tự sống: toast tín hiệu + bảng xếp hạng ---------- */
+.gold-signal-toast {
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    z-index: 1200;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    max-width: min(380px, calc(100vw - 36px));
+    padding: 13px 16px;
+    border: 1px solid var(--gold-line);
+    border-radius: 16px;
+    background: linear-gradient(145deg, rgba(240, 185, 11, .16), rgba(10, 20, 36, .94) 55%);
+    backdrop-filter: blur(14px);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, .45), 0 0 0 1px rgba(240, 185, 11, .08);
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    opacity: 0;
+    transform: translateY(14px);
+    transition: opacity .25s ease, transform .25s ease;
+}
+.gold-signal-toast.hidden { display: none; }
+.gold-signal-toast.show { opacity: 1; transform: translateY(0); }
+.gold-signal-toast:hover { border-color: var(--gold); }
+.gold-signal-toast-icon { font-size: 22px; line-height: 1; }
+.gold-signal-toast-copy { display: grid; gap: 2px; min-width: 0; }
+.gold-signal-toast-copy strong {
+    color: var(--gold);
+    font-size: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.gold-signal-toast-copy small { color: var(--text-muted); font-size: 12px; }
+
+.leaderboard-modal-card { width: min(520px, calc(100vw - 32px)); }
+.leaderboard-list { display: grid; gap: 8px; margin: 14px 0 4px; max-height: 52vh; overflow-y: auto; }
+.leaderboard-empty { color: var(--text-muted); font-size: 14px; line-height: 1.6; text-align: center; padding: 18px 8px; }
+.leaderboard-row {
+    display: grid;
+    grid-template-columns: 44px 1fr auto auto;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    border: 1px solid var(--line-strong);
+    border-radius: 14px;
+    background: rgba(255, 255, 255, .03);
+}
+.leaderboard-row.is-me {
+    border-color: var(--gold-line);
+    background: linear-gradient(145deg, rgba(240, 185, 11, .14), rgba(255, 255, 255, .02));
+}
+.leaderboard-rank { font-size: 17px; font-weight: 700; text-align: center; }
+.leaderboard-name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.leaderboard-stats { color: var(--text-muted); font-size: 12.5px; white-space: nowrap; }
+.leaderboard-points { color: var(--gold); white-space: nowrap; }
+@media (max-width: 560px) {
+    .gold-signal-toast { right: 12px; bottom: 12px; }
+    .leaderboard-row { grid-template-columns: 36px 1fr auto; }
+    .leaderboard-stats { display: none; }
+}

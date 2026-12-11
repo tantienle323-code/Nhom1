@@ -14,7 +14,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=20261211-gold-v4">
+    <link rel="stylesheet" href="style.css?v=20261211-gold-v5">
 </head>
 <body>
     <!-- Màn hình đăng nhập / đăng ký -->
@@ -77,6 +77,9 @@
             </button>
             <button id="rail-gold-dashboard-btn" class="app-rail-button" type="button" aria-label="Bảng giá vàng" title="Bảng giá vàng">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v15a1 1 0 0 0 1 1h15"/><path d="m7 15 4-5 3 3 5-7"/></svg>
+            </button>
+            <button id="rail-leaderboard-btn" class="app-rail-button" type="button" aria-label="Bảng xếp hạng dự đoán giá vàng" title="Bảng xếp hạng dự đoán">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0Z"/><path d="M7 6H4a1 1 0 0 0-1 1c0 2.2 1.8 4 4 4M17 6h3a1 1 0 0 1 1 1c0 2.2-1.8 4-4 4"/></svg>
             </button>
             <span class="app-rail-divider"></span>
             <button id="rail-files-btn" class="app-rail-button" type="button" aria-label="Ảnh và tệp đã chia sẻ" title="Ảnh và tệp đã chia sẻ">
@@ -679,6 +682,28 @@
         </section>
     </div>
 
+    <div id="leaderboard-modal" class="modal-overlay hidden">
+        <section class="tg-modal-card leaderboard-modal-card" role="dialog" aria-modal="true" aria-labelledby="leaderboard-modal-title">
+            <h3 id="leaderboard-modal-title">🏆 Bảng xếp hạng dự đoán giá vàng</h3>
+            <p class="poll-modal-hint">Mỗi sáng Bot Giá Vàng mở bình chọn “Phiên tới giá vàng tăng hay giảm?” trong phòng Tín hiệu giá vàng. Khi chốt sổ: thay đổi trên +0,1% tính là Tăng, dưới −0,1% là Giảm, còn lại là Đi ngang. Đoán đúng được +10 điểm.</p>
+            <div id="leaderboard-list" class="leaderboard-list" aria-live="polite">
+                <p class="leaderboard-empty">Đang tải bảng xếp hạng…</p>
+            </div>
+            <div class="tg-modal-actions">
+                <button id="leaderboard-goto-room-btn" class="btn-cancel" type="button">Vào phòng Tín hiệu giá vàng</button>
+                <button id="leaderboard-close-btn" class="btn-telegram" type="button">Đóng</button>
+            </div>
+        </section>
+    </div>
+
+    <button id="gold-signal-toast" class="gold-signal-toast hidden" type="button" aria-live="polite">
+        <span class="gold-signal-toast-icon" aria-hidden="true">📈</span>
+        <span class="gold-signal-toast-copy">
+            <strong id="gold-signal-toast-title">Tín hiệu giá vàng mới</strong>
+            <small>Bấm để vào phòng Tín hiệu giá vàng</small>
+        </span>
+    </button>
+
     <div id="group-modal" class="modal-overlay hidden">
         <section class="tg-modal-card" role="dialog" aria-modal="true" aria-labelledby="group-modal-title">
             <h3 id="group-modal-title">Tạo nhóm chat mới</h3>
@@ -691,6 +716,6 @@
             </div>
         </section>
     </aside>
-    <script src="app.js?v=20261211-gold-v4"></script>
+    <script src="app.js?v=20261211-gold-v5"></script>
 </body>
 </html>
