@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title>Ứng dụng chat</title>
+    <title>Chat Realtime · Cộng đồng giá vàng</title>
     <script>
         // Áp dụng giao diện sáng/tối đã lưu trước khi CSS vẽ, tránh nhấp nháy.
         try {
@@ -11,7 +11,10 @@
                 localStorage.getItem("chat_theme") === "light" ? "light" : "dark";
         } catch { document.documentElement.dataset.theme = "dark"; }
     </script>
-    <link rel="stylesheet" href="style.css?v=20261209-upgrade-v26">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css?v=20261211-gold-v3">
 </head>
 <body>
     <!-- Màn hình đăng nhập / đăng ký -->
@@ -214,9 +217,11 @@
                 <button id="attach-btn" class="tg-icon-btn" type="button" title="Gửi ảnh, video hoặc âm thanh" aria-label="Gửi ảnh, video hoặc âm thanh" onclick="document.getElementById('file-input').click()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 12.5 6.8-6.8a3.2 3.2 0 0 1 4.5 4.5l-8.5 8.5a5 5 0 0 1-7.1-7.1l8.1-8.1"/><path d="m7.5 16.5 8-8"/></svg></button>
                 <button id="voice-record-btn" class="tg-icon-btn" type="button" title="Ghi tin nhắn thoại" aria-label="Ghi tin nhắn thoại"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/></svg></button>
                 <button id="open-camera-btn" class="tg-icon-btn" type="button" title="Chụp ảnh trực tiếp" aria-label="Chụp ảnh trực tiếp"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l1.5-2h7L17 7h3v12H4Z"/><circle cx="12" cy="13" r="4"/></svg></button>
+                <button id="poll-open-btn" class="tg-icon-btn" type="button" title="Tạo bình chọn (ví dụ: vàng tăng hay giảm?)" aria-label="Tạo bình chọn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></button>
                 <div class="tg-message-composer">
                     <div id="emoji-picker" class="emoji-picker hidden" role="group" aria-label="Chọn emoji"></div>
-                    <input type="text" id="message-input" placeholder="Viết tin nhắn..." />
+                    <div id="mention-picker" class="mention-picker hidden" role="listbox" aria-label="Nhắc tên thành viên"></div>
+                    <input type="text" id="message-input" placeholder="Viết tin nhắn... (gõ @ để nhắc tên)" autocomplete="off" />
                 </div>
                 <button id="emoji-picker-btn" class="tg-icon-btn" type="button" title="Chèn emoji" aria-label="Mở bảng emoji" aria-expanded="false" aria-controls="emoji-picker"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.2 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01"/></svg></button>
                 <button id="send-btn" class="tg-send-btn" type="button" aria-label="Gửi tin nhắn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7.5 18-3.2-7.3L3 10.5Z"/><path d="M21 3 10.3 13.7"/></svg></button>
@@ -613,6 +618,38 @@
         </section>
     </div>
 
+    <div id="poll-modal" class="modal-overlay hidden">
+        <section class="tg-modal-card poll-modal-card" role="dialog" aria-modal="true" aria-labelledby="poll-modal-title">
+            <h3 id="poll-modal-title">📊 Tạo bình chọn</h3>
+            <p class="poll-modal-hint">Ví dụ: “Phiên tới giá vàng tăng hay giảm?” — cả phòng bỏ phiếu, kết quả hiện realtime.</p>
+            <form id="poll-form">
+                <label for="poll-question-input">Câu hỏi</label>
+                <input type="text" id="poll-question-input" maxlength="200" placeholder="Phiên tới giá vàng tăng hay giảm?" required />
+                <label>Lựa chọn (2–6)</label>
+                <div id="poll-options-inputs" class="poll-options-inputs">
+                    <input type="text" class="poll-option-input" maxlength="80" placeholder="Lựa chọn 1" required />
+                    <input type="text" class="poll-option-input" maxlength="80" placeholder="Lựa chọn 2" required />
+                </div>
+                <button id="poll-add-option-btn" class="btn-cancel poll-add-option-btn" type="button">＋ Thêm lựa chọn</button>
+                <div class="tg-modal-actions">
+                    <button id="poll-cancel-btn" class="btn-cancel" type="button">Hủy</button>
+                    <button id="poll-submit-btn" class="btn-telegram" type="submit">Đăng bình chọn</button>
+                </div>
+            </form>
+        </section>
+    </div>
+
+    <div id="forward-modal" class="modal-overlay hidden">
+        <section class="tg-modal-card forward-modal-card" role="dialog" aria-modal="true" aria-labelledby="forward-modal-title">
+            <h3 id="forward-modal-title">↪ Chuyển tiếp tin nhắn</h3>
+            <p class="poll-modal-hint">Chọn cuộc trò chuyện đích. Tin chuyển tiếp sẽ ghi rõ người gửi gốc.</p>
+            <div id="forward-targets" class="forward-targets"></div>
+            <div class="tg-modal-actions">
+                <button id="forward-cancel-btn" class="btn-cancel" type="button">Hủy</button>
+            </div>
+        </section>
+    </div>
+
     <div id="group-modal" class="modal-overlay hidden">
         <section class="tg-modal-card" role="dialog" aria-modal="true" aria-labelledby="group-modal-title">
             <h3 id="group-modal-title">Tạo nhóm chat mới</h3>
@@ -625,6 +662,6 @@
             </div>
         </section>
     </aside>
-    <script src="app.js?v=20261209-upgrade-v27"></script>
+    <script src="app.js?v=20261211-gold-v3"></script>
 </body>
 </html>

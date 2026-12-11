@@ -159,6 +159,18 @@ const replyComposerPreview = document.getElementById("reply-composer-preview");
 const replyComposerSender = document.getElementById("reply-composer-sender");
 const replyComposerText = document.getElementById("reply-composer-text");
 const replyComposerCancel = document.getElementById("reply-composer-cancel");
+const pollOpenButton = document.getElementById("poll-open-btn");
+const pollModal = document.getElementById("poll-modal");
+const pollForm = document.getElementById("poll-form");
+const pollQuestionInput = document.getElementById("poll-question-input");
+const pollOptionsInputs = document.getElementById("poll-options-inputs");
+const pollAddOptionButton = document.getElementById("poll-add-option-btn");
+const pollCancelButton = document.getElementById("poll-cancel-btn");
+const forwardModal = document.getElementById("forward-modal");
+const forwardTargets = document.getElementById("forward-targets");
+const forwardCancelButton = document.getElementById("forward-cancel-btn");
+const mentionPicker = document.getElementById("mention-picker");
+let forwardingMessage = null;
 const adminLink = document.getElementById("admin-link");
 const chatLayout = document.getElementById("chat-screen");
 const profileModal = document.getElementById("profile-modal");
@@ -616,7 +628,7 @@ function renderUsersList() {
 
 function createGoldRoomItem() {
     const item = document.createElement("li");
-    item.className = `tg-chat-item${currentRoom === GOLD_ROOM_ID ? " active" : ""}`;
+    item.className = `tg-chat-item gold-room-item${currentRoom === GOLD_ROOM_ID ? " active" : ""}`;
     item.addEventListener("click", () => switchGoldRoom());
     const avatar = document.createElement("span");
     avatar.className = "tg-group-avatar gold-room-avatar";
@@ -1928,7 +1940,15 @@ function connectWebSocket(room, username) {
         } else if (data.type === "edit_message") {
             const message = document.getElementById(`msg-${data._id}`);
             const body = message?.querySelector(".content > span");
-            if (body) body.textContent = `${data.new_content} (đã sửa)`;
+            if (body) {
+                body.replaceChildren();
+                appendTextWithMentions(body, data.new_content);
+                body.append(" (đã sửa)");
+            }
+        } else if (data.type === "poll_update") {
+            const message = document.getElementById(`msg-${data._id}`);
+            const card = message?.querySelector(".poll-card");
+            if (card && data.poll) renderPollCard(card, data._id, data.poll);
         } else if (data.type === "reaction_update") {
             const message = document.getElementById(`msg-${data._id}`);
             const reactions = message?.querySelector(".message-reactions");
@@ -2117,6 +2137,12 @@ function renderMessage(message) {
         });
         content.append(quote);
     }
+    if (message.forwarded_from && !message.is_deleted) {
+        const forwarded = document.createElement("div");
+        forwarded.className = "message-forwarded-label";
+        forwarded.textContent = `↪ Chuyển tiếp từ ${message.forwarded_from.sender || "thành viên"}`;
+        content.append(forwarded);
+    }
     if (isBotMessage && message.title && !message.is_deleted) {
         const title = document.createElement("strong");
         title.className = "bot-message-title";
@@ -2167,10 +2193,18 @@ function renderMessage(message) {
             body.textContent = textVal;
             content.append(body);
         }
+    } else if (message.poll) {
+        const card = document.createElement("div");
+        card.className = "poll-card";
+        renderPollCard(card, message._id, message.poll);
+        content.append(card);
     } else {
         const body = document.createElement("span");
-        body.textContent = `${textVal}${message.is_edited ? " (đã sửa)" : ""}`;
+        appendTextWithMentions(body, textVal);
+        if (message.is_edited) body.append(" (đã sửa)");
         content.append(body);
+        const mentions = Array.isArray(message.mentions) ? message.mentions : [];
+        if (mentions.includes(currentUsername) && !isSent) item.classList.add("mentions-me");
     }
 
     const meta = document.createElement("div");
@@ -2246,6 +2280,14 @@ function renderMessage(message) {
             }));
         });
         actions.append(pinAction);
+        if (!message.poll) {
+            const forward = document.createElement("button");
+            forward.type = "button";
+            forward.className = "msg-forward-action";
+            forward.textContent = "↪ Chuyển tiếp";
+            forward.addEventListener("click", () => openForwardModal(message));
+            actions.append(forward);
+        }
         const reactionToggle = document.createElement("button");
         reactionToggle.type = "button";
         reactionToggle.className = "msg-reaction-toggle";
@@ -3273,6 +3315,267 @@ if (messageSearchForm) {
     });
 }
 if (replyComposerCancel) replyComposerCancel.addEventListener("click", clearPendingReply);
+
+
+// ===== Bình chọn, chuyển tiếp, nhắc tên (@mention) =====
+function appendTextWithMentions(container, text) {
+    const pattern = /(?<![A-Za-z0-9_.-])@([A-Za-z0-9_.-]{3,30})/g;
+    let lastIndex = 0;
+    for (const match of String(text || "").matchAll(pattern)) {
+        if (match.index > lastIndex) container.append(text.slice(lastIndex, match.index));
+        const mention = document.createElement("span");
+        const name = match[1].replace(/[.-]+$/, "");
+        mention.className = `mention${name === currentUsername ? " mention-me" : ""}`;
+        mention.textContent = `@${name}`;
+        container.append(mention);
+        lastIndex = match.index + 1 + name.length;
+    }
+    if (lastIndex < text.length) container.append(text.slice(lastIndex));
+}
+
+function renderPollCard(card, messageId, poll) {
+    card.replaceChildren();
+    const question = document.createElement("strong");
+    question.className = "poll-question";
+    question.textContent = `📊 ${poll.question || "Bình chọn"}`;
+    card.append(question);
+    const total = poll.total_votes || 0;
+    const myVote = poll.votes ? poll.votes[currentUsername] : null;
+    for (const option of poll.options || []) {
+        const percent = total ? Math.round((option.votes / total) * 100) : 0;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `poll-option${myVote === option.id ? " selected" : ""}`;
+        button.disabled = Boolean(poll.closed);
+        button.setAttribute("aria-pressed", String(myVote === option.id));
+        const fill = document.createElement("span");
+        fill.className = "poll-option-fill";
+        fill.style.width = `${percent}%`;
+        const label = document.createElement("span");
+        label.className = "poll-option-label";
+        label.textContent = `${myVote === option.id ? "✓ " : ""}${option.text}`;
+        const stats = document.createElement("span");
+        stats.className = "poll-option-stats";
+        stats.textContent = `${percent}% · ${option.votes} phiếu`;
+        button.append(fill, label, stats);
+        button.addEventListener("click", async () => {
+            try {
+                const result = await apiFetch(
+                    `/messages/${encodeURIComponent(currentRoom)}/polls/${encodeURIComponent(messageId)}/vote`,
+                    { method: "POST", body: JSON.stringify({ option_id: option.id }) },
+                );
+                if (result.poll) renderPollCard(card, messageId, result.poll);
+            } catch (error) {
+                alert(error.message || "Không thể bỏ phiếu.");
+            }
+        });
+        card.append(button);
+    }
+    const footer = document.createElement("div");
+    footer.className = "poll-footer";
+    const summary = document.createElement("span");
+    summary.textContent = poll.closed
+        ? `Đã đóng · ${total} phiếu`
+        : `${total} phiếu · bấm để ${myVote ? "đổi phiếu" : "bỏ phiếu"}`;
+    footer.append(summary);
+    if (!poll.closed && poll.created_by === currentUsername) {
+        const close = document.createElement("button");
+        close.type = "button";
+        close.className = "poll-close-btn";
+        close.textContent = "Đóng bình chọn";
+        close.addEventListener("click", async () => {
+            try {
+                const result = await apiFetch(
+                    `/messages/${encodeURIComponent(currentRoom)}/polls/${encodeURIComponent(messageId)}/close`,
+                    { method: "POST" },
+                );
+                if (result.poll) renderPollCard(card, messageId, result.poll);
+            } catch (error) {
+                alert(error.message || "Không thể đóng bình chọn.");
+            }
+        });
+        footer.append(close);
+    }
+    card.append(footer);
+}
+
+function openPollModal() {
+    if (!currentRoom) return alert("Vui lòng chọn một cuộc trò chuyện trước.");
+    pollModal?.classList.remove("hidden");
+    pollQuestionInput?.focus();
+}
+
+function closePollModal() {
+    pollModal?.classList.add("hidden");
+    pollForm?.reset();
+    if (pollOptionsInputs) {
+        pollOptionsInputs.querySelectorAll(".poll-option-input").forEach((input, index) => {
+            if (index >= 2) input.remove();
+        });
+    }
+}
+
+if (pollOpenButton) pollOpenButton.addEventListener("click", openPollModal);
+if (pollCancelButton) pollCancelButton.addEventListener("click", closePollModal);
+if (pollModal) {
+    pollModal.addEventListener("click", (event) => {
+        if (event.target === pollModal) closePollModal();
+    });
+}
+if (pollAddOptionButton && pollOptionsInputs) {
+    pollAddOptionButton.addEventListener("click", () => {
+        const count = pollOptionsInputs.querySelectorAll(".poll-option-input").length;
+        if (count >= 6) return alert("Bình chọn tối đa 6 lựa chọn.");
+        const input = document.createElement("input");
+        input.type = "text";
+        input.className = "poll-option-input";
+        input.maxLength = 80;
+        input.placeholder = `Lựa chọn ${count + 1}`;
+        input.required = true;
+        pollOptionsInputs.append(input);
+        input.focus();
+    });
+}
+if (pollForm) {
+    pollForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const room = currentRoom;
+        const question = pollQuestionInput.value.trim();
+        const options = [...pollOptionsInputs.querySelectorAll(".poll-option-input")]
+            .map((input) => input.value.trim()).filter(Boolean);
+        if (!question || options.length < 2) return alert("Cần câu hỏi và ít nhất 2 lựa chọn.");
+        try {
+            await apiFetch(`/messages/${encodeURIComponent(room)}/polls`, {
+                method: "POST",
+                body: JSON.stringify({ question, options }),
+            });
+            closePollModal();
+            showToast("Đã đăng bình chọn.", "info");
+        } catch (error) {
+            alert(error.message || "Không thể tạo bình chọn.");
+        }
+    });
+}
+
+function openForwardModal(message) {
+    forwardingMessage = message;
+    if (!forwardModal || !forwardTargets) return;
+    forwardTargets.replaceChildren();
+    const targets = [];
+    if (currentRoom !== GOLD_ROOM_ID) {
+        targets.push({ room: GOLD_ROOM_ID, label: "📈 Tín hiệu giá vàng", detail: "Phòng cộng đồng" });
+    }
+    for (const group of groups) {
+        if (group.id !== currentRoom) {
+            targets.push({ room: group.id, label: `👥 ${group.name}`, detail: `${group.members.length} thành viên` });
+        }
+    }
+    for (const user of users) {
+        const room = getPrivateRoomId(currentUsername, user.username);
+        if (room !== currentRoom) {
+            targets.push({ room, label: user.username, detail: "Trò chuyện riêng" });
+        }
+    }
+    if (!targets.length) {
+        const empty = document.createElement("p");
+        empty.className = "forward-empty";
+        empty.textContent = "Chưa có cuộc trò chuyện đích nào khác.";
+        forwardTargets.append(empty);
+    }
+    for (const target of targets) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "forward-target";
+        const label = document.createElement("strong");
+        label.textContent = target.label;
+        const detail = document.createElement("small");
+        detail.textContent = target.detail;
+        button.append(label, detail);
+        button.addEventListener("click", async () => {
+            try {
+                await apiFetch(`/messages/${encodeURIComponent(currentRoom)}/forward`, {
+                    method: "POST",
+                    body: JSON.stringify({ message_id: forwardingMessage._id, target_room: target.room }),
+                });
+                forwardModal.classList.add("hidden");
+                forwardingMessage = null;
+                showToast(`Đã chuyển tiếp tới ${target.label}.`, "info");
+            } catch (error) {
+                alert(error.message || "Không thể chuyển tiếp tin nhắn.");
+            }
+        });
+        forwardTargets.append(button);
+    }
+    forwardModal.classList.remove("hidden");
+}
+
+if (forwardCancelButton) {
+    forwardCancelButton.addEventListener("click", () => {
+        forwardModal?.classList.add("hidden");
+        forwardingMessage = null;
+    });
+}
+if (forwardModal) {
+    forwardModal.addEventListener("click", (event) => {
+        if (event.target === forwardModal) {
+            forwardModal.classList.add("hidden");
+            forwardingMessage = null;
+        }
+    });
+}
+
+function mentionCandidates() {
+    const names = new Set();
+    const group = groups.find((item) => item.id === currentRoom);
+    if (group) group.members.forEach((name) => names.add(name));
+    users.forEach((user) => names.add(user.username));
+    names.delete(currentUsername);
+    return [...names].sort();
+}
+
+function updateMentionPicker() {
+    if (!mentionPicker || !messageInput) return;
+    const caret = messageInput.selectionStart ?? messageInput.value.length;
+    const before = messageInput.value.slice(0, caret);
+    const match = before.match(/(?:^|\s)@([A-Za-z0-9_.-]*)$/);
+    if (!match || !currentRoom) {
+        mentionPicker.classList.add("hidden");
+        return;
+    }
+    const query = match[1].toLocaleLowerCase();
+    const candidates = mentionCandidates()
+        .filter((name) => name.toLocaleLowerCase().includes(query))
+        .slice(0, 6);
+    if (!candidates.length) {
+        mentionPicker.classList.add("hidden");
+        return;
+    }
+    mentionPicker.replaceChildren();
+    for (const name of candidates) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "mention-option";
+        button.setAttribute("role", "option");
+        button.textContent = `@${name}`;
+        button.addEventListener("click", () => {
+            const start = caret - match[1].length - 1;
+            messageInput.value = `${messageInput.value.slice(0, start)}@${name} ${messageInput.value.slice(caret)}`;
+            const nextCaret = start + name.length + 2;
+            messageInput.focus();
+            messageInput.setSelectionRange(nextCaret, nextCaret);
+            mentionPicker.classList.add("hidden");
+        });
+        mentionPicker.append(button);
+    }
+    mentionPicker.classList.remove("hidden");
+}
+
+if (messageInput) {
+    messageInput.addEventListener("input", updateMentionPicker);
+    messageInput.addEventListener("blur", () => {
+        window.setTimeout(() => mentionPicker?.classList.add("hidden"), 150);
+    });
+}
 
 if (sendBtn) sendBtn.addEventListener("click", sendMessage);
 if (messageInput) {
