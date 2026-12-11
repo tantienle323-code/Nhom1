@@ -448,6 +448,41 @@ class GoldSignalSchema(BaseModel):
         return value
 
 
+
+class PollCreateSchema(BaseModel):
+    """Bình chọn trong phòng chat (ví dụ: dự đoán giá vàng tăng/giảm)."""
+
+    question: str = Field(min_length=1, max_length=200)
+    options: list[str] = Field(min_length=2, max_length=6)
+
+    @field_validator("question")
+    @classmethod
+    def normalize_question(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Câu hỏi bình chọn không được để trống.")
+        return value
+
+    @field_validator("options")
+    @classmethod
+    def normalize_options(cls, values: list[str]) -> list[str]:
+        cleaned = [value.strip() for value in values]
+        if any(not value or len(value) > 80 for value in cleaned):
+            raise ValueError("Mỗi lựa chọn phải có từ 1 đến 80 ký tự.")
+        if len({value.casefold() for value in cleaned}) != len(cleaned):
+            raise ValueError("Các lựa chọn bình chọn không được trùng nhau.")
+        return cleaned
+
+
+class PollVoteSchema(BaseModel):
+    option_id: str = Field(min_length=1, max_length=20)
+
+
+class ForwardMessageSchema(BaseModel):
+    message_id: str = Field(min_length=1, max_length=64)
+    target_room: str = Field(min_length=1, max_length=100)
+
+
 PERSPECTIVE_ROLES = (
     ("Người trong cuộc", "Hãy suy nghĩ như người đang trực tiếp đối mặt tình huống."),
     ("Gia đình", "Hãy nhìn vấn đề từ góc độ gia đình và những người thân."),
@@ -535,6 +570,67 @@ def build_message_reaction_summary(reactions: dict) -> list[dict[str, object]]:
         {"emoji": emoji, "count": len(usernames), "users": sorted(usernames)}
         for emoji, usernames in sorted(grouped.items())
     ]
+
+
+MENTION_PATTERN = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9_.-]{3,30})")
+
+
+def extract_mentions(content: str) -> list[str]:
+    """Lấy danh sách @username được nhắc trong tin nhắn (không trùng, giữ thứ tự)."""
+    mentions: list[str] = []
+    for match in MENTION_PATTERN.finditer(content or ""):
+        username = match.group(1).rstrip(".-")
+        if len(username) >= 3 and username not in mentions:
+            mentions.append(username)
+    return mentions[:20]
+
+
+def present_poll(poll: dict | None) -> dict | None:
+    """Chuẩn hóa dữ liệu bình chọn để gửi cho frontend kèm tổng phiếu."""
+    if not isinstance(poll, dict):
+        return None
+    raw_votes = poll.get("votes") if isinstance(poll.get("votes"), dict) else {}
+    # Phiếu lưu theo khóa băm (username có thể chứa dấu chấm) giống reactions.
+    votes = {
+        vote["username"]: vote["option_id"]
+        for vote in raw_votes.values()
+        if isinstance(vote, dict) and vote.get("username") and vote.get("option_id")
+    }
+    options = []
+    for option in poll.get("options", []):
+        if not isinstance(option, dict) or not option.get("id"):
+            continue
+        voters = sorted(user for user, choice in votes.items() if choice == option["id"])
+        options.append({
+            "id": option["id"],
+            "text": option.get("text", ""),
+            "votes": len(voters),
+            "voters": voters,
+        })
+    return {
+        "question": poll.get("question", ""),
+        "options": options,
+        "votes": votes,
+        "total_votes": sum(option["votes"] for option in options),
+        "closed": bool(poll.get("closed")),
+        "created_by": poll.get("created_by", ""),
+    }
+
+
+def present_message(message: dict) -> dict:
+    """Chuẩn hóa một tin nhắn trước khi trả qua API/WebSocket."""
+    if isinstance(message.get("_id"), ObjectId):
+        message["_id"] = str(message["_id"])
+    if isinstance(message.get("created_at"), datetime.datetime):
+        message["created_at"] = message["created_at"].isoformat()
+    reactions = message.get("reactions", {})
+    message["reactions"] = (
+        build_message_reaction_summary(reactions) if isinstance(reactions, dict) else reactions
+    )
+    message["is_pinned"] = bool(message.get("is_pinned"))
+    if message.get("poll"):
+        message["poll"] = present_poll(message["poll"])
+    return message
 
 
 def assign_perspective_roles(members: list[str]) -> dict[str, dict[str, str]]:
@@ -1170,9 +1266,7 @@ async def get_messages(
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể tải tin nhắn.") from exc
     for message in messages:
-        message["_id"] = str(message["_id"])
-        message["reactions"] = build_message_reaction_summary(message.get("reactions", {}))
-        message["is_pinned"] = bool(message.get("is_pinned"))
+        present_message(message)
     messages.reverse()
     return messages
 
@@ -1313,9 +1407,184 @@ async def get_room_message(
         raise HTTPException(status_code=503, detail="Không thể tải tin nhắn.") from exc
     if not message:
         raise HTTPException(status_code=404, detail="Không tìm thấy tin nhắn trong cuộc trò chuyện.")
-    message["_id"] = str(message["_id"])
-    message["reactions"] = build_message_reaction_summary(message.get("reactions", {}))
-    message["is_pinned"] = bool(message.get("is_pinned"))
+    return present_message(message)
+
+
+@app.post("/api/messages/{room}/polls", status_code=201)
+async def create_poll(
+    room: str,
+    data: PollCreateSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Tạo bình chọn trong phòng chat và phát realtime cho mọi người đang mở phòng."""
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    if not await allow_chat_message(room, username):
+        raise HTTPException(status_code=429, detail="Bạn gửi quá nhanh. Vui lòng chờ vài giây.")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    message = {
+        "type": "chat",
+        "room": room,
+        "sender": username,
+        "content": f"📊 Bình chọn: {data.question}",
+        "timestamp": now.strftime("%H:%M"),
+        "created_at": now,
+        "is_edited": False,
+        "is_deleted": False,
+        "is_pinned": False,
+        "delivered_to": [],
+        "read_by": {},
+        "mentions": extract_mentions(data.question),
+        "poll": {
+            "question": data.question,
+            "options": [
+                {"id": f"opt{index + 1}", "text": text}
+                for index, text in enumerate(data.options)
+            ],
+            "votes": {},
+            "closed": False,
+            "created_by": username,
+        },
+    }
+    try:
+        result = await message_collection.insert_one(message)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tạo bình chọn.") from exc
+    message["_id"] = result.inserted_id
+    present_message(message)
+    await manager.broadcast_to_room(room, message)
+    return message
+
+
+@app.post("/api/messages/{room}/polls/{message_id}/vote")
+async def vote_poll(
+    room: str,
+    message_id: str,
+    data: PollVoteSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Bỏ phiếu (bấm lại lựa chọn khác để đổi phiếu) và phát kết quả realtime."""
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    if not ObjectId.is_valid(message_id):
+        raise HTTPException(status_code=400, detail="Mã bình chọn không hợp lệ.")
+    query = {"_id": ObjectId(message_id), "room": room, "is_deleted": {"$ne": True}}
+    try:
+        message = await message_collection.find_one(query)
+        if not message or not isinstance(message.get("poll"), dict):
+            raise HTTPException(status_code=404, detail="Không tìm thấy bình chọn trong cuộc trò chuyện.")
+        poll = message["poll"]
+        if poll.get("closed"):
+            raise HTTPException(status_code=409, detail="Bình chọn này đã đóng.")
+        option_ids = {option.get("id") for option in poll.get("options", []) if isinstance(option, dict)}
+        if data.option_id not in option_ids:
+            raise HTTPException(status_code=400, detail="Lựa chọn bình chọn không hợp lệ.")
+        vote_key = hashlib.sha256(username.encode("utf-8")).hexdigest()
+        result = await message_collection.update_one(
+            query,
+            {"$set": {f"poll.votes.{vote_key}": {
+                "username": username, "option_id": data.option_id,
+            }}},
+        )
+        if not result.matched_count:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bình chọn trong cuộc trò chuyện.")
+        updated = await message_collection.find_one(query)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể ghi phiếu bầu.") from exc
+    presented = present_poll(updated.get("poll") if updated else poll)
+    await manager.broadcast_to_room(room, {
+        "type": "poll_update", "_id": message_id, "poll": presented,
+    })
+    return {"ok": True, "poll": presented}
+
+
+@app.post("/api/messages/{room}/polls/{message_id}/close")
+async def close_poll(
+    room: str,
+    message_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Đóng bình chọn — chỉ người tạo mới được đóng."""
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    if not ObjectId.is_valid(message_id):
+        raise HTTPException(status_code=400, detail="Mã bình chọn không hợp lệ.")
+    query = {"_id": ObjectId(message_id), "room": room, "is_deleted": {"$ne": True}}
+    try:
+        message = await message_collection.find_one(query)
+        if not message or not isinstance(message.get("poll"), dict):
+            raise HTTPException(status_code=404, detail="Không tìm thấy bình chọn trong cuộc trò chuyện.")
+        if message["poll"].get("created_by") != username:
+            raise HTTPException(status_code=403, detail="Chỉ người tạo mới đóng được bình chọn.")
+        await message_collection.update_one(query, {"$set": {"poll.closed": True}})
+        updated = await message_collection.find_one(query)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể đóng bình chọn.") from exc
+    presented = present_poll(updated.get("poll") if updated else message["poll"])
+    await manager.broadcast_to_room(room, {
+        "type": "poll_update", "_id": message_id, "poll": presented,
+    })
+    return {"ok": True, "poll": presented}
+
+
+@app.post("/api/messages/{room}/forward", status_code=201)
+async def forward_message(
+    room: str,
+    data: ForwardMessageSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Chuyển tiếp một tin nhắn sang phòng khác mà người dùng thuộc về."""
+    if data.target_room == room:
+        raise HTTPException(status_code=400, detail="Hãy chọn cuộc trò chuyện đích khác phòng hiện tại.")
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện nguồn.")
+    if not await is_room_member(data.target_room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện đích.")
+    if not ObjectId.is_valid(data.message_id):
+        raise HTTPException(status_code=400, detail="Mã tin nhắn không hợp lệ.")
+    if not await allow_chat_message(data.target_room, username):
+        raise HTTPException(status_code=429, detail="Bạn gửi quá nhanh. Vui lòng chờ vài giây.")
+    try:
+        source = await message_collection.find_one({
+            "_id": ObjectId(data.message_id),
+            "room": room,
+            "is_deleted": {"$ne": True},
+        })
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải tin nhắn gốc.") from exc
+    if not source:
+        raise HTTPException(status_code=404, detail="Tin nhắn gốc không còn khả dụng.")
+    if source.get("poll"):
+        raise HTTPException(status_code=400, detail="Bình chọn không chuyển tiếp được; hãy tạo bình chọn mới ở phòng đích.")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    message = {
+        "type": "chat",
+        "room": data.target_room,
+        "sender": username,
+        "content": source.get("content", ""),
+        "timestamp": now.strftime("%H:%M"),
+        "created_at": now,
+        "is_edited": False,
+        "is_deleted": False,
+        "is_pinned": False,
+        "delivered_to": [],
+        "read_by": {},
+        "mentions": extract_mentions(source.get("content", "")),
+        "forwarded_from": {
+            "sender": source.get("sender", ""),
+            "room": room,
+            "message_id": str(source["_id"]),
+        },
+    }
+    if source.get("title"):
+        message["title"] = source["title"]
+    try:
+        result = await message_collection.insert_one(message)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể chuyển tiếp tin nhắn.") from exc
+    message["_id"] = result.inserted_id
+    present_message(message)
+    await manager.broadcast_to_room(data.target_room, message)
     return message
 
 
@@ -2941,6 +3210,9 @@ async def websocket_endpoint(
                     "delivered_to": [],
                     "read_by": {},
                 }
+                mentions = extract_mentions(content)
+                if mentions:
+                    message["mentions"] = mentions
                 if reply_to:
                     message["reply_to"] = reply_to
                 result = await message_collection.insert_one(message)
@@ -3329,10 +3601,8 @@ async def get_group_messages(
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể tải tin nhắn nhóm.") from exc
     for message in messages:
-        message["_id"] = str(message["_id"])
         message.setdefault("room", group_id)
-        message["reactions"] = build_message_reaction_summary(message.get("reactions", {}))
-        message["is_pinned"] = bool(message.get("is_pinned"))
+        present_message(message)
     messages.reverse()
     return messages
 
