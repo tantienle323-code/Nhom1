@@ -14,7 +14,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=20261211-gold-v3">
+    <link rel="stylesheet" href="style.css?v=20261211-gold-v4">
 </head>
 <body>
     <!-- Màn hình đăng nhập / đăng ký -->
@@ -72,8 +72,11 @@
             <button id="app-rail-avatar-button" class="app-rail-avatar" type="button" aria-label="Mở hồ sơ cá nhân" title="Hồ sơ cá nhân">
                 <img id="app-rail-avatar" src="https://via.placeholder.com/44" alt="" />
             </button>
-            <button class="app-rail-button active" type="button" aria-label="Cuộc trò chuyện" title="Cuộc trò chuyện">
+            <button id="rail-chat-btn" class="app-rail-button active" type="button" aria-label="Cuộc trò chuyện" title="Cuộc trò chuyện">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-6.5A7.5 7.5 0 1 1 20 11.5Z"/><path d="M8 10h8M8 13h5"/></svg>
+            </button>
+            <button id="rail-gold-dashboard-btn" class="app-rail-button" type="button" aria-label="Bảng giá vàng" title="Bảng giá vàng">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v15a1 1 0 0 0 1 1h15"/><path d="m7 15 4-5 3 3 5-7"/></svg>
             </button>
             <span class="app-rail-divider"></span>
             <button id="rail-files-btn" class="app-rail-button" type="button" aria-label="Ảnh và tệp đã chia sẻ" title="Ảnh và tệp đã chia sẻ">
@@ -87,6 +90,11 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1 1.4 1.1-1.5 2.6-1.7-.7a8 8 0 0 1-1.5.9l-.3 1.8h-3l-.3-1.8a8 8 0 0 1-1.5-.9l-1.7.7-1.5-2.6 1.4-1.1a7 7 0 0 1 0-1.8l-1.4-1.1 1.5-2.6 1.7.7a8 8 0 0 1 1.5-.9l.3-1.8h3l.3 1.8a8 8 0 0 1 1.5.9l1.7-.7 1.5 2.6-1.4 1.1a7 7 0 0 1 0 1.7Z"/></svg>
             </button>
         </nav>
+        <button id="gold-ticker" class="gold-ticker" type="button" title="Giá vàng GC=F · Yahoo Chart API (trễ ~10 phút) · Bấm để mở bảng giá vàng" aria-label="Giá vàng, bấm để mở bảng giá vàng">
+            <span class="gold-ticker-label">Vàng</span>
+            <span id="gold-ticker-value" class="gold-ticker-value is-unavailable">chưa có dữ liệu</span>
+            <span id="gold-ticker-source" class="gold-ticker-source">Yahoo · trễ ~10 phút</span>
+        </button>
         <header class="tg-topbar">
             <div class="tg-topbar-brand">
                 <div class="tg-sidebar-brand">
@@ -228,6 +236,27 @@
             </div>
         </main>
         </div>
+
+        <!-- Bảng giá vàng (app Streamlit cổng 8501) nhúng trong cùng một nhà -->
+        <section id="gold-dashboard" class="gold-dashboard hidden" aria-label="Bảng giá vàng">
+            <header class="gold-dashboard-header">
+                <button id="gold-dashboard-back-btn" class="gold-dashboard-back" type="button">← Quay lại chat</button>
+                <div class="gold-dashboard-heading">
+                    <strong>Bảng giá vàng</strong>
+                    <small>Phân tích &amp; dự báo giá vàng AI · dữ liệu Yahoo trễ ~10 phút</small>
+                </div>
+                <button id="gold-dashboard-reload-btn" class="gold-dashboard-action" type="button" title="Tải lại bảng giá">↻ Tải lại</button>
+                <a id="gold-dashboard-open-link" class="gold-dashboard-action" href="#" target="_blank" rel="noopener">Mở bảng giá ở tab riêng ↗</a>
+            </header>
+            <div class="gold-dashboard-body">
+                <div id="gold-dashboard-loading" class="gold-dashboard-loading" role="status">
+                    <span class="gold-dashboard-spinner" aria-hidden="true"></span>
+                    <span>Đang tải bảng giá vàng…</span>
+                    <small>Nếu chờ lâu, hãy chắc chắn app giá vàng đang chạy rồi bấm “Tải lại” hoặc mở ở tab riêng.</small>
+                </div>
+                <iframe id="gold-dashboard-frame" class="gold-dashboard-frame" title="Bảng giá vàng" allowfullscreen></iframe>
+            </div>
+        </section>
     </div>
 
     <div id="camera-modal" class="modal-overlay hidden">
@@ -662,6 +691,6 @@
             </div>
         </section>
     </aside>
-    <script src="app.js?v=20261211-gold-v3"></script>
+    <script src="app.js?v=20261211-gold-v4"></script>
 </body>
 </html>

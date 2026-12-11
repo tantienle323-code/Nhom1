@@ -431,6 +431,7 @@ function setAuthenticated(username, token, isAdmin, newRefreshToken = "") {
     loadChatState();
     if (chatStateTimer) clearInterval(chatStateTimer);
     chatStateTimer = setInterval(loadChatState, 15000);
+    startGoldTicker();
 }
 
 function showLogin() {
@@ -456,6 +457,8 @@ function signOut(reload = true) {
     perspectiveRefreshTimer = null;
     if (chatStateTimer) clearInterval(chatStateTimer);
     chatStateTimer = null;
+    stopGoldTicker();
+    closeGoldDashboard();
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = null;
     reconnectingRoom = "";
@@ -6042,6 +6045,112 @@ if (musicModal) {
         }
     });
 }
+
+// ===== Gộp hai app: ticker giá vàng + bảng giá nhúng (Streamlit 8501) =====
+// Chat là "nhà" duy nhất: một địa chỉ, một lần đăng nhập. Chuyển qua lại
+// chat/dashboard chỉ ẩn/hiện view — không reload, không đóng WebSocket,
+// không mất trạng thái cuộc trò chuyện đang mở.
+const goldTicker = document.getElementById("gold-ticker");
+const goldTickerValue = document.getElementById("gold-ticker-value");
+const goldTickerSource = document.getElementById("gold-ticker-source");
+const railChatButton = document.getElementById("rail-chat-btn");
+const railGoldDashboardButton = document.getElementById("rail-gold-dashboard-btn");
+const goldDashboard = document.getElementById("gold-dashboard");
+const goldDashboardFrame = document.getElementById("gold-dashboard-frame");
+const goldDashboardLoading = document.getElementById("gold-dashboard-loading");
+const goldDashboardBackButton = document.getElementById("gold-dashboard-back-btn");
+const goldDashboardReloadButton = document.getElementById("gold-dashboard-reload-btn");
+const goldDashboardOpenLink = document.getElementById("gold-dashboard-open-link");
+let goldTickerTimer = null;
+let goldDashboardLoaded = false;
+
+function goldDashboardUrl(embed) {
+    // Suy từ hostname hiện tại để chạy cả localhost lẫn máy khác trong LAN.
+    const host = location.hostname || "localhost";
+    return `${location.protocol}//${host}:8501/${embed ? "?embed=true" : ""}`;
+}
+
+function renderGoldTicker(data) {
+    if (!goldTickerValue) return;
+    if (!data || !data.available || typeof data.price !== "number") {
+        goldTickerValue.textContent = "chưa có dữ liệu";
+        goldTickerValue.className = "gold-ticker-value is-unavailable";
+        if (goldTickerSource) goldTickerSource.textContent = "Yahoo · trễ ~10 phút";
+        return;
+    }
+    const pct = typeof data.change_pct === "number" ? data.change_pct : 0;
+    const arrow = pct > 0 ? "▲" : pct < 0 ? "▼" : "■";
+    const priceText = data.price.toLocaleString("en-US", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+    });
+    const pctText = `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`;
+    goldTickerValue.textContent = `$${priceText}/oz ${arrow} ${pctText}`;
+    goldTickerValue.className = `gold-ticker-value${pct > 0 ? " is-up" : pct < 0 ? " is-down" : ""}`;
+    const quoteClock = typeof data.quote_time === "string" ? data.quote_time.slice(11, 16) : "";
+    if (goldTickerSource) {
+        goldTickerSource.textContent = `Yahoo · trễ ~10 phút${quoteClock ? ` · ${quoteClock}` : ""}`;
+    }
+    if (goldTicker) {
+        goldTicker.title = `Giá vàng GC=F · ${data.source || "Yahoo Chart API (trễ ~10 phút)"}`
+            + `${quoteClock ? ` · cập nhật ${quoteClock}` : ""} · Bấm để mở bảng giá vàng`;
+    }
+}
+
+async function refreshGoldTicker() {
+    if (!accessToken || chatScreen.classList.contains("hidden")) return;
+    try {
+        renderGoldTicker(await apiFetch("/gold/ticker"));
+    } catch {
+        // Lỗi mạng/401 (apiFetch đã tự đăng xuất nếu hết phiên): hiện mờ, không vỡ layout.
+        if (accessToken) renderGoldTicker(null);
+    }
+}
+
+function startGoldTicker() {
+    stopGoldTicker();
+    refreshGoldTicker();
+    goldTickerTimer = setInterval(refreshGoldTicker, 60000);
+}
+
+function stopGoldTicker() {
+    if (goldTickerTimer) clearInterval(goldTickerTimer);
+    goldTickerTimer = null;
+}
+
+function openGoldDashboard() {
+    if (!goldDashboard) return;
+    goldDashboard.classList.remove("hidden");
+    railGoldDashboardButton?.classList.add("active");
+    railChatButton?.classList.remove("active");
+    if (!goldDashboardLoaded && goldDashboardFrame) {
+        // Lazy: chỉ tải Streamlit khi người dùng mở bảng giá lần đầu.
+        goldDashboardLoading?.classList.remove("hidden");
+        goldDashboardFrame.src = goldDashboardUrl(true);
+        goldDashboardLoaded = true;
+    }
+}
+
+function closeGoldDashboard() {
+    goldDashboard?.classList.add("hidden");
+    railGoldDashboardButton?.classList.remove("active");
+    railChatButton?.classList.add("active");
+}
+
+if (goldDashboardOpenLink) goldDashboardOpenLink.href = goldDashboardUrl(false);
+goldTicker?.addEventListener("click", openGoldDashboard);
+railGoldDashboardButton?.addEventListener("click", openGoldDashboard);
+railChatButton?.addEventListener("click", closeGoldDashboard);
+goldDashboardBackButton?.addEventListener("click", closeGoldDashboard);
+goldDashboardReloadButton?.addEventListener("click", () => {
+    if (!goldDashboardFrame) return;
+    goldDashboardLoading?.classList.remove("hidden");
+    goldDashboardFrame.src = goldDashboardUrl(true);
+    goldDashboardLoaded = true;
+});
+goldDashboardFrame?.addEventListener("load", () => {
+    goldDashboardLoading?.classList.add("hidden");
+});
 
 // Kiểm tra phiên đăng nhập hiện tại khi khởi chạy ứng dụng
 if (accessToken) {

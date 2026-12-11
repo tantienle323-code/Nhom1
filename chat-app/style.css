@@ -3264,3 +3264,180 @@ html[data-theme="light"] .poll-footer { color: rgba(226, 238, 255, .85); }
 html[data-theme="light"] .poll-close-btn { color: rgba(226, 238, 255, .9); border-color: rgba(226, 238, 255, .4); }
 html[data-theme="light"] .tg-brand-status { color: var(--text-muted); }
 html[data-theme="light"] .tg-sidebar-brand p { color: var(--text-muted); }
+
+/* =====================================================================
+   GỘP HAI APP 11/12/2026 — thanh ticker giá vàng + bảng giá nhúng.
+   Chat là "nhà" duy nhất: ticker cố định trên cùng (30px), mọi khung
+   cố định cũ dịch xuống đúng 30px; dashboard phủ khu vực chính,
+   rail trái vẫn hiện để quay lại. Chỉ thêm class mới.
+   ===================================================================== */
+:root { --gold-ticker-h: 30px; }
+
+.gold-ticker {
+    position: fixed;
+    z-index: 19;
+    top: 0;
+    right: 0;
+    left: 56px;
+    display: flex;
+    height: var(--gold-ticker-h);
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 0 12px;
+    border: 0;
+    border-bottom: 1px solid var(--gold-line);
+    background: linear-gradient(90deg, rgba(240, 185, 11, .1), var(--glass-strong) 28%, var(--glass-strong) 72%, rgba(240, 185, 11, .1));
+    backdrop-filter: blur(14px);
+    color: var(--text-main);
+    font-size: 12.5px;
+    cursor: pointer;
+    transition: background .18s var(--ease);
+}
+.gold-ticker:hover { background: linear-gradient(90deg, rgba(240, 185, 11, .18), var(--panel-hover) 30%, var(--panel-hover) 70%, rgba(240, 185, 11, .18)); }
+.gold-ticker-label { color: var(--gold-bright); font-weight: 800; letter-spacing: .04em; }
+.gold-ticker-value { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.gold-ticker-value.is-up { color: var(--success); }
+.gold-ticker-value.is-down { color: var(--danger); }
+.gold-ticker-value.is-unavailable { color: var(--text-muted); font-weight: 600; }
+.gold-ticker-source { color: var(--text-faint); font-size: 11px; white-space: nowrap; }
+html[data-theme="light"] .gold-ticker-value.is-up { color: #0a7d4f; }
+html[data-theme="light"] .gold-ticker-value.is-down { color: #c62f3b; }
+
+/* Dịch các khung cố định cũ xuống dưới thanh ticker */
+.tg-topbar-brand { top: var(--gold-ticker-h); }
+.tg-topbar-search { top: calc(var(--gold-ticker-h) + 76px); }
+.tg-sidebar { top: calc(var(--gold-ticker-h) + 136px); }
+.tg-topbar .tg-chat-header { top: var(--gold-ticker-h); }
+.tg-chat-main { top: calc(var(--gold-ticker-h) + 76px); }
+.conversation-info-sidebar { top: var(--gold-ticker-h); }
+
+#rail-gold-dashboard-btn { color: var(--gold-bright); }
+#rail-gold-dashboard-btn:hover { background: var(--gold-soft); color: var(--gold-bright); }
+
+/* View bảng giá vàng nhúng (iframe Streamlit cổng 8501) */
+.gold-dashboard {
+    position: fixed;
+    z-index: 18;
+    top: var(--gold-ticker-h);
+    right: 0;
+    bottom: 0;
+    left: 56px;
+    display: flex;
+    flex-direction: column;
+    background:
+        radial-gradient(900px 500px at 85% -10%, rgba(240, 185, 11, .06), transparent 60%),
+        var(--app-bg);
+}
+.gold-dashboard-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+    background: var(--glass);
+    backdrop-filter: blur(16px);
+}
+.gold-dashboard-back {
+    flex: 0 0 auto;
+    padding: 8px 14px;
+    border: 1px solid var(--gold-line);
+    border-radius: 999px;
+    background: var(--gold-soft);
+    color: var(--gold-bright);
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background .18s var(--ease), transform .18s var(--ease);
+}
+.gold-dashboard-back:hover { background: rgba(240, 185, 11, .22); transform: translateY(-1px); }
+.gold-dashboard-heading { display: flex; min-width: 0; flex: 1; flex-direction: column; }
+.gold-dashboard-heading strong { font-size: 15px; font-weight: 800; letter-spacing: -.01em; }
+.gold-dashboard-heading small {
+    overflow: hidden;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.gold-dashboard-action {
+    flex: 0 0 auto;
+    padding: 8px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: var(--glass);
+    color: var(--text-main);
+    font-size: 12.5px;
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+    transition: border-color .18s var(--ease), background .18s var(--ease);
+}
+.gold-dashboard-action:hover { border-color: var(--gold-line); background: var(--panel-hover); }
+.gold-dashboard-body { position: relative; min-height: 0; flex: 1; }
+.gold-dashboard-frame { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: transparent; }
+.gold-dashboard-loading {
+    position: absolute;
+    z-index: 1;
+    inset: 0;
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    gap: 10px;
+    padding: 24px;
+    color: var(--text-muted);
+    font-size: 14px;
+    font-weight: 600;
+    text-align: center;
+}
+.gold-dashboard-loading small { max-width: 46ch; color: var(--text-faint); font-size: 12px; font-weight: 500; line-height: 1.6; }
+.gold-dashboard-spinner {
+    width: 34px;
+    height: 34px;
+    border: 3px solid var(--line-strong);
+    border-top-color: var(--gold);
+    border-radius: 50%;
+    animation: gold-dashboard-spin .8s linear infinite;
+}
+@keyframes gold-dashboard-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+    .gold-dashboard-spinner { animation: none; }
+}
+
+@media (max-width: 1200px) and (min-width: 701px) {
+    .gold-ticker, .gold-dashboard { left: 52px; }
+}
+@media (max-width: 900px) and (min-width: 701px) {
+    .gold-ticker, .gold-dashboard { left: 48px; }
+}
+@media (max-width: 700px) {
+    .gold-ticker {
+        left: 0;
+        height: calc(var(--gold-ticker-h) + env(safe-area-inset-top));
+        padding-top: env(safe-area-inset-top);
+        font-size: 12px;
+    }
+    .gold-dashboard { top: calc(var(--gold-ticker-h) + env(safe-area-inset-top)); left: 0; }
+    .tg-topbar-brand {
+        top: calc(var(--gold-ticker-h) + env(safe-area-inset-top));
+        height: 62px;
+        min-height: 62px;
+        padding-top: 7px;
+    }
+    .tg-topbar-search { top: calc(var(--gold-ticker-h) + 62px + env(safe-area-inset-top)); }
+    .tg-sidebar { top: calc(var(--gold-ticker-h) + 120px + env(safe-area-inset-top)); }
+    .tg-topbar .tg-chat-header {
+        top: calc(var(--gold-ticker-h) + env(safe-area-inset-top));
+        height: 62px;
+        min-height: 62px;
+        padding-top: 0;
+    }
+    .tg-chat-main { top: calc(var(--gold-ticker-h) + 62px + env(safe-area-inset-top)); }
+    .gold-dashboard-header { gap: 8px; padding: 8px 10px; }
+    .gold-dashboard-heading small { display: none; }
+    .gold-dashboard-back, .gold-dashboard-action { padding: 7px 10px; font-size: 12px; }
+}
+@media (max-width: 560px) {
+    .gold-ticker-source { display: none; }
+    .gold-dashboard-heading strong { font-size: 13.5px; }
+}
