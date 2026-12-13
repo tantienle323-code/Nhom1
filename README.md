@@ -1,6 +1,6 @@
-# Chat Realtime
+# KaratChat
 
-Ứng dụng chat riêng và chat nhóm dùng FastAPI, WebSocket và MongoDB. Backend phục vụ giao diện tại `http://127.0.0.1:8000`.
+Ứng dụng chat riêng và chat nhóm của cộng đồng giá vàng KaratChat dùng FastAPI, WebSocket và MongoDB. Backend phục vụ giao diện tại `http://127.0.0.1:8000`.
 
 ## Chạy trên Windows
 
@@ -59,7 +59,7 @@ Nếu chưa cấu hình `ADMIN_USERNAME` và `ADMIN_PASSWORD`, các chức năng
 3. Nếu Windows Firewall chặn kết nối, mở PowerShell **Run as administrator** và thêm luật chỉ cho phép thiết bị trong mạng nội bộ:
 
    ```powershell
-   New-NetFirewallRule -DisplayName "Chat Realtime - LAN" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8000 -Profile Private -RemoteAddress LocalSubnet
+   New-NetFirewallRule -DisplayName "KaratChat - LAN" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8000 -Profile Private -RemoteAddress LocalSubnet
    ```
 
 4. Trên máy chủ, tìm địa chỉ IPv4:

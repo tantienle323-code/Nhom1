@@ -839,7 +839,7 @@ async function loadChatState() {
         renderGroupsList();
         renderUsersList();
         document.title = state.total_unread
-            ? `(${state.total_unread}) Chat Realtime`
+            ? `(${state.total_unread}) KaratChat`
             : "Ứng dụng chat";
     } catch (error) {
         console.error("Không thể tải trạng thái cuộc trò chuyện:", error);
@@ -2005,7 +2005,7 @@ async function markChatRead(room) {
         renderGroupsList();
         renderUsersList();
         document.title = Object.values(unreadCounts).reduce((total, count) => total + count, 0)
-            ? `(${Object.values(unreadCounts).reduce((total, count) => total + count, 0)}) Chat Realtime`
+            ? `(${Object.values(unreadCounts).reduce((total, count) => total + count, 0)}) KaratChat`
             : "Ứng dụng chat";
     } catch (error) {
         console.error("Không thể cập nhật tin đã đọc:", error);
@@ -4382,7 +4382,7 @@ function createFriendItem(user, actions = [], onSelect = null) {
     const name = document.createElement("strong");
     name.textContent = user.username;
     const bio = document.createElement("span");
-    bio.textContent = user.bio || "Thành viên Chat Realtime";
+    bio.textContent = user.bio || "Thành viên KaratChat";
     identity.append(name, bio);
     if (onSelect) {
         const openButton = document.createElement("button");

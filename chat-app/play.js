@@ -422,7 +422,7 @@ async function initialize() {
         location.replace("arcade.html");
         return;
     }
-    document.title = `${gameInfo[game].title} - Chat Realtime`;
+    document.title = `${gameInfo[game].title} - KaratChat`;
     document.getElementById("game-title").textContent = gameInfo[game].title;
     document.getElementById("game-subtitle").textContent = gameInfo[game].subtitle;
     document.getElementById("overlay-icon").textContent = gameInfo[game].icon;
