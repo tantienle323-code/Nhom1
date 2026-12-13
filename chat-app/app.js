@@ -1293,9 +1293,14 @@ async function handleCallSignal(data) {
         }
         pendingCallInvite = { ...data, room: data.room || currentRoom };
         clearCallTimers();
+        // Lời mời gửi lại sau khi mạng chớp chỉ còn một phần thời gian
+        // chờ: reo đúng phần còn lại, không reo quá hạn người gọi.
+        const ringMs = Number.isFinite(data.expires_in_ms)
+            ? Math.min(CALL_RING_TIMEOUT_MS, Math.max(1000, data.expires_in_ms))
+            : CALL_RING_TIMEOUT_MS;
         callRingTimer = setTimeout(() => {
             if (pendingCallInvite?.call_id === data.call_id) rejectVideoCall();
-        }, CALL_RING_TIMEOUT_MS);
+        }, ringMs);
         updateVideoCallButton();
         if (callTitle) callTitle.textContent = pendingCallInvite.room.startsWith("group_") ? "Cuộc gọi nhóm" : "Cuộc gọi video";
         if (callIncomingText) callIncomingText.textContent = `${data.sender} đang mời bạn tham gia cuộc gọi video.`;
@@ -1318,6 +1323,18 @@ async function handleCallSignal(data) {
         return;
     }
     if (data.action === "peer_left") {
+        if (
+            pendingCallInvite?.call_id === data.call_id
+            && pendingCallInvite.sender === data.sender
+        ) {
+            // Người gọi đã hủy/mất kết nối trong lúc đang reo: tắt chuông.
+            clearCallTimers();
+            pendingCallInvite = null;
+            callOverlay?.classList.add("hidden");
+            callIncoming?.classList.add("hidden");
+            updateVideoCallButton();
+            return;
+        }
         if (activeCall?.id === data.call_id) {
             closeCallPeer(data.sender);
             const others = [...activeCall.participants].filter((name) => name !== currentUsername);

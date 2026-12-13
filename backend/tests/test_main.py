@@ -1580,15 +1580,249 @@ class WebRTCCallManagerTests(unittest.IsolatedAsyncioTestCase):
         await sessions.start("chat_alice_bob", call_id, "alice")
         await sessions.join("chat_alice_bob", call_id, "bob")
 
-        left, participants = await sessions.leave("chat_alice_bob", call_id, "alice")
+        left, participants, _ = await sessions.leave("chat_alice_bob", call_id, "alice")
         self.assertTrue(left)
         self.assertEqual(participants, ["bob"])
         self.assertTrue(await sessions.exists("chat_alice_bob", call_id))
 
-        left, participants = await sessions.leave("chat_alice_bob", call_id, "bob")
+        left, participants, _ = await sessions.leave("chat_alice_bob", call_id, "bob")
         self.assertTrue(left)
         self.assertEqual(participants, [])
         self.assertFalse(await sessions.exists("chat_alice_bob", call_id))
+
+    async def test_pending_invite_only_for_recipients_and_expires(self):
+        sessions = main.WebRTCCallManager()
+        call_id = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+        room = "group_room"
+        await sessions.start(room, call_id, "alice")
+        self.assertTrue(
+            await sessions.remember_invite(
+                room, call_id, "alice", {"bob", "carol", "alice"}, now=1000.0
+            )
+        )
+
+        bob_events = await sessions.pending_invites_for("bob", now=1010.0)
+        self.assertEqual(len(bob_events), 1)
+        self.assertEqual(bob_events[0]["sender"], "alice")
+        self.assertEqual(bob_events[0]["room"], room)
+        self.assertEqual(bob_events[0]["expires_in_ms"], 35000)
+        self.assertEqual(len(await sessions.pending_invites_for("carol", now=1010.0)), 1)
+        # Người gọi và người ngoài phòng không nhận lời mời đang chờ.
+        self.assertEqual(await sessions.pending_invites_for("alice", now=1010.0), [])
+        self.assertEqual(await sessions.pending_invites_for("eve", now=1010.0), [])
+        # Hết hạn 45 giây thì không gửi lại nữa.
+        self.assertEqual(await sessions.pending_invites_for("bob", now=1045.0), [])
+        self.assertEqual(await sessions.pending_invites_for("carol", now=1046.0), [])
+
+    async def test_pending_invite_cleared_on_join_reject_and_caller_leave(self):
+        sessions = main.WebRTCCallManager()
+        call_id = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+        room = "group_room"
+        await sessions.start(room, call_id, "alice")
+        await sessions.remember_invite(room, call_id, "alice", {"bob", "carol", "david"})
+
+        # Bob bắt máy: chỉ pending của Bob bị xóa.
+        joined, _ = await sessions.join(room, call_id, "bob")
+        self.assertTrue(joined)
+        self.assertEqual(await sessions.pending_invites_for("bob"), [])
+        self.assertEqual(len(await sessions.pending_invites_for("carol")), 1)
+
+        # Carol từ chối: pending của Carol bị xóa, David vẫn còn.
+        await sessions.clear_pending(room, call_id, "carol")
+        self.assertEqual(await sessions.pending_invites_for("carol"), [])
+        self.assertEqual(len(await sessions.pending_invites_for("david")), 1)
+
+        # Thành viên thường rời đi không hủy lời mời của người còn lại,
+        # nhưng người gọi rời đi thì xóa hết và trả danh sách cần báo hủy.
+        _, _, notify = await sessions.leave(room, call_id, "bob")
+        self.assertEqual(notify, set())
+        self.assertEqual(len(await sessions.pending_invites_for("david")), 1)
+        _, _, notify = await sessions.leave(room, call_id, "alice")
+        self.assertEqual(notify, {"david"})
+        self.assertEqual(await sessions.pending_invites_for("david"), [])
+
+    def _call_endpoint_socket(self, username, incoming=(), block_after=False):
+        token = main.create_access_token(username)
+
+        class FakeSocket:
+            def __init__(self):
+                self.headers = {"sec-websocket-protocol": f"bearer.{token}, chat"}
+                self.events = []
+                self.incoming = list(incoming)
+
+            async def accept(self, subprotocol):
+                pass
+
+            async def receive_json(self):
+                if self.incoming:
+                    return self.incoming.pop(0)
+                if block_after:
+                    await asyncio.sleep(3600)
+                raise main.WebSocketDisconnect()
+
+            async def send_json(self, event):
+                self.events.append(event)
+
+            async def close(self, code, reason):
+                self.close_code = code
+
+        return FakeSocket()
+
+    async def test_offline_recipient_gets_invite_when_inbox_connects(self):
+        # Bob offline lúc Alice gọi, online trong hạn 45 giây: inbox vừa
+        # mở phải nhận lại lời mời. Carol (người ngoài) thì không. Sau khi
+        # Bob từ chối, kết nối lại cũng không nhận lại nữa.
+        room = "chat_alice_bob"
+        call_id = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+        manager = main.ConnectionManager()
+        calls = main.WebRTCCallManager()
+
+        class Users:
+            async def find_one(self, query, projection):
+                return {"username": query.get("username", "alice")}
+
+        alice = self._call_endpoint_socket("alice", [{
+            "type": "call_signal",
+            "action": "invite",
+            "call_id": call_id,
+            "target": "bob",
+        }], block_after=True)
+        with (
+            patch.object(main, "user_collection", Users()),
+            patch.object(main, "is_room_member", new=AsyncMock(return_value=True)),
+            patch.object(main, "manager", manager),
+            patch.object(main, "call_manager", calls),
+        ):
+            alice_task = asyncio.create_task(
+                main.websocket_endpoint(alice, room, "alice")
+            )
+            try:
+                for _ in range(100):
+                    if await calls.pending_invites_for("bob"):
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(len(await calls.pending_invites_for("bob")), 1)
+
+                carol = self._call_endpoint_socket("carol")
+                await main.websocket_endpoint(carol, "inbox_carol", "carol")
+                self.assertFalse(
+                    any(event.get("action") == "invite" for event in carol.events)
+                )
+
+                bob = self._call_endpoint_socket("bob", [{
+                    "type": "call_signal",
+                    "action": "reject",
+                    "call_id": call_id,
+                    "room": room,
+                }])
+                await main.websocket_endpoint(bob, "inbox_bob", "bob")
+                invites = [
+                    event for event in bob.events if event.get("action") == "invite"
+                ]
+                self.assertEqual(len(invites), 1)
+                self.assertEqual(invites[0]["sender"], "alice")
+                self.assertEqual(invites[0]["room"], room)
+                self.assertLessEqual(
+                    invites[0]["expires_in_ms"],
+                    main.CALL_INVITE_TTL_SECONDS * 1000,
+                )
+
+                # Đã từ chối: inbox kết nối lại không gửi lại lời mời.
+                bob_again = self._call_endpoint_socket("bob")
+                await main.websocket_endpoint(bob_again, "inbox_bob", "bob")
+                self.assertFalse(
+                    any(
+                        event.get("action") == "invite"
+                        for event in bob_again.events
+                    )
+                )
+            finally:
+                alice_task.cancel()
+                try:
+                    await alice_task
+                except asyncio.CancelledError:
+                    pass
+
+    async def test_expired_pending_invite_is_not_resent_on_inbox_connect(self):
+        room = "chat_alice_bob"
+        call_id = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+        calls = main.WebRTCCallManager()
+        await calls.start(room, call_id, "alice")
+        await calls.remember_invite(
+            room,
+            call_id,
+            "alice",
+            {"bob"},
+            now=main.time.monotonic() - main.CALL_INVITE_TTL_SECONDS - 1,
+        )
+
+        class Users:
+            async def find_one(self, query, projection):
+                return {"username": query.get("username", "bob")}
+
+        bob = self._call_endpoint_socket("bob")
+        with (
+            patch.object(main, "user_collection", Users()),
+            patch.object(main, "is_room_member", new=AsyncMock(return_value=True)),
+            patch.object(main, "manager", main.ConnectionManager()),
+            patch.object(main, "call_manager", calls),
+        ):
+            await main.websocket_endpoint(bob, "inbox_bob", "bob")
+        self.assertFalse(
+            any(event.get("action") == "invite" for event in bob.events)
+        )
+
+    async def test_caller_leave_clears_pending_and_notifies_ringing_user(self):
+        room = "chat_alice_bob"
+        call_id = "6ba7b811-9dad-11d1-80b4-00c04fd430c8"
+        manager = main.ConnectionManager()
+        calls = main.WebRTCCallManager()
+        # Bob đang reo ở kênh inbox (phòng khác phòng gọi).
+        bob = self._call_endpoint_socket("bob")
+        await manager.connect("inbox_bob", "bob", bob)
+
+        class Users:
+            async def find_one(self, query, projection):
+                return {"username": query.get("username", "alice")}
+
+        alice = self._call_endpoint_socket("alice", [
+            {
+                "type": "call_signal",
+                "action": "invite",
+                "call_id": call_id,
+                "target": "bob",
+            },
+            {"type": "call_signal", "action": "leave", "call_id": call_id},
+        ], block_after=True)
+        with (
+            patch.object(main, "user_collection", Users()),
+            patch.object(main, "is_room_member", new=AsyncMock(return_value=True)),
+            patch.object(main, "manager", manager),
+            patch.object(main, "call_manager", calls),
+        ):
+            alice_task = asyncio.create_task(
+                main.websocket_endpoint(alice, room, "alice")
+            )
+            try:
+                for _ in range(100):
+                    if any(
+                        event.get("action") == "peer_left" for event in bob.events
+                    ):
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertTrue(
+                    any(event.get("action") == "invite" for event in bob.events)
+                )
+                self.assertTrue(
+                    any(event.get("action") == "peer_left" for event in bob.events)
+                )
+                self.assertEqual(await calls.pending_invites_for("bob"), [])
+            finally:
+                alice_task.cancel()
+                try:
+                    await alice_task
+                except asyncio.CancelledError:
+                    pass
 
     async def test_call_endpoint_rejects_signaling_to_nonparticipants(self):
         token = main.create_access_token("alice")

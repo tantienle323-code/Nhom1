@@ -2859,12 +2859,47 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 MAX_CALL_PARTICIPANTS = 4
+# Khớp CALL_RING_TIMEOUT_MS ở frontend: lời mời chỉ còn giá trị trong
+# khoảng người gọi còn đang chờ bắt máy.
+CALL_INVITE_TTL_SECONDS = 45
 
 
 class WebRTCCallManager:
     def __init__(self):
         self.sessions: dict[tuple[str, str], dict] = {}
+        # Lời mời đang chờ theo (room, call_id): người nhận có thể đang
+        # mất mạng/đang kết nối lại đúng lúc được gọi, hoặc hoàn toàn
+        # offline. Giữ lại tối đa CALL_INVITE_TTL_SECONDS để gửi lại khi
+        # kênh inbox của họ mở, thay vì mất cuộc gọi hẳn.
+        self.pending_invites: dict[tuple[str, str], dict] = {}
         self._lock = asyncio.Lock()
+
+    def _prune_pending_locked(self, now: float):
+        for key, invite in list(self.pending_invites.items()):
+            if invite["expires_at"] <= now or key not in self.sessions:
+                del self.pending_invites[key]
+
+    def _clear_pending_locked(
+        self, room: str, call_id: str, username: str | None = None
+    ) -> set[str]:
+        """Xóa pending của một người nhận, hoặc của mọi người nhận.
+
+        Trả về tập người nhận vừa bị xóa để endpoint báo hủy nếu cần.
+        """
+        key = (room, call_id)
+        invite = self.pending_invites.get(key)
+        if not invite:
+            return set()
+        if username is None:
+            removed = set(invite["recipients"])
+            del self.pending_invites[key]
+            return removed
+        if username not in invite["recipients"]:
+            return set()
+        invite["recipients"].discard(username)
+        if not invite["recipients"]:
+            del self.pending_invites[key]
+        return {username}
 
     async def start(self, room: str, call_id: str, initiator: str) -> bool:
         async with self._lock:
@@ -2878,6 +2913,71 @@ class WebRTCCallManager:
         async with self._lock:
             return (room, call_id) in self.sessions
 
+    async def remember_invite(
+        self,
+        room: str,
+        call_id: str,
+        sender: str,
+        recipients,
+        now: float | None = None,
+    ) -> bool:
+        """Lưu lời mời đang chờ cho các người nhận đã kiểm chứng."""
+        now = time.monotonic() if now is None else now
+        async with self._lock:
+            self._prune_pending_locked(now)
+            session = self.sessions.get((room, call_id))
+            if not session:
+                return False
+            pending_recipients = {
+                recipient
+                for recipient in recipients
+                if isinstance(recipient, str)
+                and recipient != sender
+                and recipient not in session["participants"]
+            }
+            if not pending_recipients:
+                return False
+            self.pending_invites[(room, call_id)] = {
+                "sender": sender,
+                "recipients": pending_recipients,
+                "expires_at": now + CALL_INVITE_TTL_SECONDS,
+            }
+            return True
+
+    async def pending_invites_for(
+        self, username: str, now: float | None = None
+    ) -> list[dict]:
+        """Lời mời còn hạn của một người nhận, để gửi lại khi inbox mở.
+
+        Chỉ trả cho đúng người nhận đã lưu; lời mời hết hạn hoặc phiên
+        gọi đã kết thúc bị loại và không bao giờ gửi lại.
+        """
+        now = time.monotonic() if now is None else now
+        async with self._lock:
+            self._prune_pending_locked(now)
+            events = []
+            for (room, call_id), invite in self.pending_invites.items():
+                if username not in invite["recipients"]:
+                    continue
+                events.append({
+                    "type": "call_signal",
+                    "action": "invite",
+                    "call_id": call_id,
+                    "sender": invite["sender"],
+                    "room": room,
+                    "expires_in_ms": max(
+                        0, int((invite["expires_at"] - now) * 1000)
+                    ),
+                })
+            events.sort(key=lambda event: event["expires_in_ms"])
+            return events
+
+    async def clear_pending(
+        self, room: str, call_id: str, username: str | None = None
+    ) -> set[str]:
+        async with self._lock:
+            return self._clear_pending_locked(room, call_id, username)
+
     async def join(self, room: str, call_id: str, username: str) -> tuple[bool, list[str]]:
         async with self._lock:
             session = self.sessions.get((room, call_id))
@@ -2887,6 +2987,8 @@ class WebRTCCallManager:
             if username not in participants and len(participants) >= MAX_CALL_PARTICIPANTS:
                 return False, sorted(participants)
             participants.add(username)
+            # Đã bắt máy thì không gửi lại lời mời cho người này nữa.
+            self._clear_pending_locked(room, call_id, username)
             return True, sorted(participants)
 
     async def can_signal(self, room: str, call_id: str, sender: str, target: str) -> bool:
@@ -2899,19 +3001,35 @@ class WebRTCCallManager:
                 and sender != target
             )
 
-    async def leave(self, room: str, call_id: str, username: str) -> tuple[bool, list[str]]:
+    async def leave(
+        self, room: str, call_id: str, username: str
+    ) -> tuple[bool, list[str], set[str]]:
+        """Rời cuộc gọi; phần tử thứ ba là người đang chờ cần báo hủy.
+
+        Người gọi hủy/rời đi hoặc phiên kết thúc thì mọi lời mời đang
+        chờ bị xóa và người nhận đang reo cần được báo để tắt chuông.
+        Thành viên khác rời nhóm gọi thì lời mời cho người còn lại vẫn
+        còn giá trị.
+        """
         async with self._lock:
             key = (room, call_id)
             session = self.sessions.get(key)
             if not session or username not in session["participants"]:
-                return False, []
+                return False, [], set()
             session["participants"].remove(username)
             participants = sorted(session["participants"])
+            notify: set[str] = set()
+            if username == session["initiator"] or not participants:
+                notify = self._clear_pending_locked(room, call_id)
+            else:
+                self._clear_pending_locked(room, call_id, username)
             if not participants:
                 del self.sessions[key]
-            return True, participants
+            return True, participants, notify
 
-    async def disconnect(self, room: str, username: str) -> list[tuple[str, list[str]]]:
+    async def disconnect(
+        self, room: str, username: str
+    ) -> list[tuple[str, list[str], set[str]]]:
         updates = []
         async with self._lock:
             for key, session in list(self.sessions.items()):
@@ -2919,7 +3037,12 @@ class WebRTCCallManager:
                     continue
                 session["participants"].remove(username)
                 participants = sorted(session["participants"])
-                updates.append((key[1], participants))
+                notify: set[str] = set()
+                if username == session["initiator"] or not participants:
+                    notify = self._clear_pending_locked(key[0], key[1])
+                else:
+                    self._clear_pending_locked(key[0], key[1], username)
+                updates.append((key[1], participants, notify))
                 if not participants:
                     del self.sessions[key]
         return updates
@@ -3673,6 +3796,13 @@ async def websocket_endpoint(
 
     await manager.connect(room, username, websocket)
     try:
+        if room == f"inbox_{username}":
+            # Kênh riêng vừa mở (đăng nhập, kết nối lại sau khi mạng chớp,
+            # hoặc online trở lại): gửi lại lời mời gọi còn hạn chưa xử lý
+            # cho đúng kết nối này. Không phát định kỳ nên không spam;
+            # bản trùng phía frontend tự bỏ qua.
+            for invite_event in await call_manager.pending_invites_for(username):
+                await websocket.send_json(invite_event)
         for online_username in await manager.online_users(room):
             await manager.broadcast_to_room(
                 room, {"type": "presence", "username": online_username, "online": True}
@@ -3891,16 +4021,8 @@ async def websocket_endpoint(
                     if not await call_manager.start(room, call_id, username):
                         await send_socket_error(websocket, "Cuộc gọi này đã được tạo.")
                         continue
-                    invite_event = {
-                        "type": "call_signal",
-                        "action": "invite",
-                        "call_id": call_id,
-                        "sender": username,
-                        "room": room,
-                    }
-                    await manager.broadcast_to_room(room, invite_event)
-                    # Phát thêm tới người nhận ở bất kỳ phòng nào họ đang mở,
-                    # nếu không họ chỉ thấy cuộc gọi khi mở đúng cuộc trò chuyện.
+                    # Người nhận đã kiểm chứng: chat riêng theo target khớp
+                    # phòng, nhóm theo danh sách thành viên trong DB.
                     invite_targets: set[str] = set()
                     target = data.get("target")
                     if (
@@ -3920,6 +4042,23 @@ async def websocket_endpoint(
                         for member in (group or {}).get("members", []):
                             if isinstance(member, str) and member != username:
                                 invite_targets.add(member)
+                    # Giữ lời mời đang chờ trước khi phát: người nhận mất
+                    # mạng đúng lúc này (hoặc đang offline) sẽ nhận lại
+                    # khi kênh inbox của họ mở, trong hạn 45 giây.
+                    await call_manager.remember_invite(
+                        room, call_id, username, invite_targets
+                    )
+                    invite_event = {
+                        "type": "call_signal",
+                        "action": "invite",
+                        "call_id": call_id,
+                        "sender": username,
+                        "room": room,
+                        "expires_in_ms": CALL_INVITE_TTL_SECONDS * 1000,
+                    }
+                    await manager.broadcast_to_room(room, invite_event)
+                    # Phát thêm tới người nhận ở bất kỳ phòng nào họ đang mở,
+                    # nếu không họ chỉ thấy cuộc gọi khi mở đúng cuộc trò chuyện.
                     for invite_target in invite_targets:
                         await manager.send_to_user_anywhere(
                             invite_target, invite_event
@@ -3942,6 +4081,9 @@ async def websocket_endpoint(
                 elif action == "reject":
                     if not await call_manager.exists(call_room, call_id):
                         continue
+                    # Đã từ chối thì không gửi lại lời mời cho người này khi
+                    # inbox của họ kết nối lại nữa.
+                    await call_manager.clear_pending(call_room, call_id, username)
                     await manager.broadcast_to_room(call_room, {
                         "type": "call_signal",
                         "action": "reject",
@@ -3949,14 +4091,23 @@ async def websocket_endpoint(
                         "sender": username,
                     })
                 elif action == "leave":
-                    left, _ = await call_manager.leave(call_room, call_id, username)
+                    left, _, notify_pending = await call_manager.leave(
+                        call_room, call_id, username
+                    )
                     if left:
-                        await manager.broadcast_to_room(call_room, {
+                        peer_left_event = {
                             "type": "call_signal",
                             "action": "peer_left",
                             "call_id": call_id,
                             "sender": username,
-                        })
+                        }
+                        await manager.broadcast_to_room(call_room, peer_left_event)
+                        # Người đang reo ở phòng khác cũng phải tắt chuông
+                        # khi người gọi hủy, không chỉ người trong phòng gọi.
+                        for pending_user in notify_pending:
+                            await manager.send_to_user_anywhere(
+                                pending_user, peer_left_event
+                            )
                 elif action in {"offer", "answer", "ice"}:
                     target = data.get("target")
                     if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{3,30}", target):
@@ -4110,14 +4261,24 @@ async def websocket_endpoint(
             pass
     finally:
         if await manager.disconnect(room, username, websocket):
-            for call_id, _ in await call_manager.disconnect(room, username):
+            for call_id, _, notify_pending in await call_manager.disconnect(
+                room, username
+            ):
+                peer_left_event = {
+                    "type": "call_signal",
+                    "action": "peer_left",
+                    "call_id": call_id,
+                    "sender": username,
+                }
                 try:
-                    await manager.broadcast_to_room(room, {
-                        "type": "call_signal",
-                        "action": "peer_left",
-                        "call_id": call_id,
-                        "sender": username,
-                    })
+                    await manager.broadcast_to_room(room, peer_left_event)
+                    # Người gọi mất kết nối: xóa pending (đã làm trong
+                    # call_manager.disconnect) và báo người đang reo ở
+                    # phòng khác tắt chuông.
+                    for pending_user in notify_pending:
+                        await manager.send_to_user_anywhere(
+                            pending_user, peer_left_event
+                        )
                 except (RuntimeError, WebSocketDisconnect, WebSocketDisconnected):
                     logger.debug("Could not broadcast a call update for %s.", username)
             try:
