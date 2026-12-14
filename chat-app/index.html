@@ -159,6 +159,9 @@
         <div class="tg-workspace">
         <!-- CỘT TRÁI: SIDEBAR DANH SÁCH CHAT -->
         <aside class="tg-sidebar">
+            <section id="story-bar-section" class="story-bar-section" aria-label="Story 24 giờ">
+                <div id="story-bar" class="story-bar"></div>
+            </section>
             <section id="pinned-chat-section" class="tg-chat-section tg-pinned-section hidden">
                 <h3 class="tg-chat-section-title">Đã ghim</h3>
                 <ul id="pinned-chats-list" class="tg-chat-list" aria-label="Cuộc trò chuyện đã ghim"></ul>
@@ -294,6 +297,57 @@
             </div>
         </section>
     </div>
+    <!-- Đăng story: chụp ảnh hoặc chọn ảnh, tự hết hạn sau 24 giờ -->
+    <div id="story-composer-modal" class="modal-overlay hidden">
+        <section class="story-composer-card" role="dialog" aria-modal="true" aria-labelledby="story-composer-title">
+            <h3 id="story-composer-title">Đăng story</h3>
+            <p class="story-composer-hint">Story hiển thị cho mọi người và tự hết hạn sau 24 giờ.</p>
+            <div id="story-composer-choices" class="story-composer-choices">
+                <button id="story-take-photo-btn" class="story-choice-btn" type="button">
+                    <span class="story-choice-icon" aria-hidden="true">📷</span>
+                    <span>Chụp ảnh</span>
+                </button>
+                <button id="story-pick-photo-btn" class="story-choice-btn" type="button">
+                    <span class="story-choice-icon" aria-hidden="true">🖼️</span>
+                    <span>Chọn ảnh từ máy</span>
+                </button>
+            </div>
+            <input id="story-file-input" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />
+            <video id="story-camera-preview" class="story-composer-media hidden" autoplay playsinline aria-label="Khung xem trước camera story"></video>
+            <img id="story-photo-preview" class="story-composer-media hidden" alt="Ảnh story xem trước" />
+            <canvas id="story-canvas" class="hidden"></canvas>
+            <input id="story-caption-input" class="story-caption-input hidden" type="text" maxlength="200" placeholder="Thêm chú thích (không bắt buộc)..." aria-label="Chú thích story" />
+            <p id="story-composer-status" class="story-composer-status" aria-live="polite"></p>
+            <div class="tg-modal-actions">
+                <button id="story-composer-cancel-btn" class="btn-cancel" type="button">Hủy</button>
+                <button id="story-retake-btn" class="btn-cancel hidden" type="button">Chụp lại</button>
+                <button id="story-capture-btn" class="btn-telegram hidden" type="button">Chụp ảnh</button>
+                <button id="story-post-btn" class="btn-telegram hidden" type="button">Đăng story</button>
+            </div>
+        </section>
+    </div>
+
+    <!-- Xem story toàn màn hình -->
+    <div id="story-viewer" class="story-viewer hidden" role="dialog" aria-modal="true" aria-label="Xem story">
+        <div class="story-viewer-frame">
+            <div id="story-progress" class="story-progress" aria-hidden="true"></div>
+            <header class="story-viewer-header">
+                <img id="story-viewer-avatar" class="story-viewer-avatar" src="https://via.placeholder.com/44" alt="" />
+                <div class="story-viewer-identity">
+                    <strong id="story-viewer-name"></strong>
+                    <small id="story-viewer-time"></small>
+                </div>
+                <span id="story-viewer-views" class="story-viewer-views hidden"></span>
+                <button id="story-viewer-delete-btn" class="story-viewer-icon-btn hidden" type="button" title="Xóa story" aria-label="Xóa story">🗑️</button>
+                <button id="story-viewer-close-btn" class="story-viewer-icon-btn" type="button" title="Đóng story" aria-label="Đóng story">×</button>
+            </header>
+            <img id="story-viewer-image" class="story-viewer-image" alt="Ảnh story" />
+            <p id="story-viewer-caption" class="story-viewer-caption hidden" data-no-i18n></p>
+            <button id="story-viewer-prev" class="story-viewer-zone story-viewer-zone-prev" type="button" aria-label="Story trước"></button>
+            <button id="story-viewer-next" class="story-viewer-zone story-viewer-zone-next" type="button" aria-label="Story tiếp theo"></button>
+        </div>
+    </div>
+
     <div id="app-toast" class="app-toast" role="status" aria-live="polite"></div>
 
     <!-- MODAL PROFILE/SETTINGS (TELEGRAM STYLE) -->
@@ -731,6 +785,6 @@
         </section>
     </aside>
     <script src="i18n.js?v=20261214-song-ngu"></script>
-    <script src="app.js?v=20261214-sky-san-ho"></script>
+    <script src="app.js?v=20261214-story"></script>
 </body>
 </html>

@@ -22,9 +22,9 @@ from typing import Annotated
 
 import bcrypt
 from bson import ObjectId
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -98,6 +98,13 @@ GOLD_PREDICTION_POINTS = 10
 GOLD_DIRECTION_THRESHOLD_PCT = 0.1
 gold_bot_state_collection = database["gold_bot_state"]
 gold_prediction_score_collection = database["gold_prediction_scores"]
+# Story ảnh 24 giờ: ảnh lưu thẳng trong MongoDB (binary) vì đĩa
+# container Railway không bền — redeploy là mất file trong uploads/.
+story_collection = database["stories"]
+STORY_TTL_SECONDS = 24 * 60 * 60
+MAX_STORY_IMAGE_BYTES = 1536 * 1024  # 1.5 MB sau khi client đã nén
+MAX_ACTIVE_STORIES_PER_USER = 20
+MAX_STORY_CAPTION_LENGTH = 200
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "chat-app"
 UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -131,6 +138,10 @@ async def lifespan(_: FastAPI):
         await message_collection.create_index([("room", 1), ("_id", -1)])
         await message_collection.create_index([("room", 1), ("sender", 1), ("_id", -1)])
         await world_pet_collection.create_index("room", unique=True)
+        # TTL: Mongo tự xóa story khi qua expires_at (lọc khi đọc vẫn là
+        # chốt chính vì TTL dọn theo chu kỳ ~60 giây).
+        await story_collection.create_index("expires_at", expireAfterSeconds=0)
+        await story_collection.create_index([("username", 1), ("created_at", -1)])
         if ADMIN_USERNAME:
             admin = await user_collection.find_one({"username": ADMIN_USERNAME})
             if not admin:
@@ -2816,6 +2827,28 @@ class ConnectionManager:
             except (WebSocketDisconnect, WebSocketDisconnected, RuntimeError):
                 await self.disconnect(room, username, connection)
 
+    async def broadcast_to_inboxes(self, message_data: dict, exclude_username: str = ""):
+        """Phát sự kiện nhẹ tới kênh inbox của mọi người đang online.
+
+        Dùng cho story mới: thanh story của người khác cập nhật ngay mà
+        không cần đang mở đúng cuộc trò chuyện nào. Chỉ gửi qua inbox
+        (mỗi người một kết nối) để tránh trùng lặp qua các phòng chat.
+        """
+        async with self._lock:
+            connections = [
+                (room, username, connection)
+                for room, room_users in self.rooms.items()
+                if room.startswith("inbox_")
+                for username, user_connections in room_users.items()
+                if username != exclude_username
+                for connection in user_connections
+            ]
+        for room, username, connection in connections:
+            try:
+                await connection.send_json(message_data)
+            except (WebSocketDisconnect, WebSocketDisconnected, RuntimeError):
+                await self.disconnect(room, username, connection)
+
     async def send_to_user_anywhere(self, username: str, message_data: dict) -> bool:
         """Gửi tới mọi kết nối của một người dùng ở bất kỳ phòng nào.
 
@@ -4463,6 +4496,268 @@ async def submit_perspective_response(
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể lưu câu trả lời đổi góc nhìn.") from exc
     return present_perspective_topic(topic, current_user)
+
+
+# ============================================================
+# STORY ẢNH 24 GIỜ
+# Ảnh lưu binary trong MongoDB (đĩa container Railway không bền),
+# client nén trước (cạnh dài ~1280, JPEG) nên 1.5 MB là thoải mái.
+# Hết hạn: lọc khi đọc + dọn khi tiện + chỉ mục TTL ở lifespan.
+# ============================================================
+
+STORY_IMAGE_SIGNATURES = {
+    "image/jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
+    "image/png": lambda data: data.startswith(b"\x89PNG\r\n\x1a\n"),
+    "image/webp": lambda data: len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP",
+}
+
+
+def _story_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _as_utc(value) -> datetime.datetime | None:
+    if not isinstance(value, datetime.datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=datetime.timezone.utc)
+    return value.astimezone(datetime.timezone.utc)
+
+
+def present_story(story: dict, username: str, include_viewers: bool = False) -> dict:
+    created_at = _as_utc(story.get("created_at"))
+    expires_at = _as_utc(story.get("expires_at"))
+    viewers = [name for name in story.get("viewers", []) if isinstance(name, str)]
+    is_mine = story.get("username") == username
+    presented = {
+        "id": str(story.get("_id")),
+        "username": story.get("username", ""),
+        "caption": story.get("caption", ""),
+        "image_url": f"/api/stories/{story.get('_id')}/image",
+        "content_type": story.get("content_type", "image/jpeg"),
+        "created_at": created_at.isoformat() if created_at else "",
+        "expires_at": expires_at.isoformat() if expires_at else "",
+        "is_mine": is_mine,
+        "seen": is_mine or username in viewers,
+        # Lượt xem chỉ chủ story mới thấy.
+        "view_count": len(viewers) if is_mine else None,
+    }
+    if include_viewers and is_mine:
+        presented["viewers"] = viewers
+    return presented
+
+
+async def _cleanup_expired_stories(now: datetime.datetime) -> None:
+    try:
+        await story_collection.delete_many({"expires_at": {"$lte": now}})
+    except PyMongoError:
+        logger.warning("Could not clean up expired stories.", exc_info=True)
+
+
+async def _get_live_story(story_id: str) -> dict:
+    if not ObjectId.is_valid(story_id):
+        raise HTTPException(status_code=404, detail="Không tìm thấy story.")
+    try:
+        story = await story_collection.find_one({"_id": ObjectId(story_id)})
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải story.") from exc
+    if not story:
+        raise HTTPException(status_code=404, detail="Không tìm thấy story.")
+    expires_at = _as_utc(story.get("expires_at"))
+    if expires_at is None or expires_at <= _story_now():
+        # Hết hạn thì coi như không còn, dọn luôn bản ghi.
+        try:
+            await story_collection.delete_one({"_id": story["_id"]})
+        except PyMongoError:
+            pass
+        raise HTTPException(status_code=404, detail="Story đã hết hạn.")
+    return story
+
+
+@app.post("/api/stories", status_code=201)
+async def create_story(
+    file: Annotated[UploadFile, File()],
+    username: Annotated[str, Depends(get_current_username)],
+    caption: Annotated[str, Form(max_length=MAX_STORY_CAPTION_LENGTH)] = "",
+):
+    content_type = (getattr(file, "content_type", "") or "").split(";")[0].strip().lower()
+    signature_matches = STORY_IMAGE_SIGNATURES.get(content_type)
+    if not signature_matches:
+        await file.close()
+        raise HTTPException(status_code=400, detail="Story chỉ nhận ảnh JPEG, PNG hoặc WebP.")
+    chunks = []
+    total_size = 0
+    try:
+        while chunk := await file.read(64 * 1024):
+            total_size += len(chunk)
+            if total_size > MAX_STORY_IMAGE_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Ảnh story vượt quá giới hạn 1,5 MB. Hãy chọn ảnh nhỏ hơn.",
+                )
+            chunks.append(chunk)
+    finally:
+        await file.close()
+    image_data = b"".join(chunks)
+    if not image_data or not signature_matches(image_data[:16]):
+        raise HTTPException(status_code=400, detail="Nội dung tệp không phải ảnh hợp lệ.")
+
+    now = _story_now()
+    await _cleanup_expired_stories(now)
+    try:
+        active_count = await story_collection.count_documents(
+            {"username": username, "expires_at": {"$gt": now}}
+        )
+        if active_count >= MAX_ACTIVE_STORIES_PER_USER:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Bạn đã có {MAX_ACTIVE_STORIES_PER_USER} story đang hiển thị. Hãy chờ story cũ hết hạn hoặc xóa bớt.",
+            )
+        document = {
+            "username": username,
+            "caption": caption.strip(),
+            "image": image_data,
+            "content_type": content_type,
+            "created_at": now,
+            "expires_at": now + timedelta(seconds=STORY_TTL_SECONDS),
+            "viewers": [],
+        }
+        result = await story_collection.insert_one(document)
+        document["_id"] = result.inserted_id
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể đăng story.") from exc
+
+    # Báo realtime qua inbox để thanh story của mọi người cập nhật ngay.
+    await manager.broadcast_to_inboxes(
+        {
+            "type": "story_new",
+            "username": username,
+            "story_id": str(document["_id"]),
+        },
+        exclude_username=username,
+    )
+    return {"status": "ok", "story": present_story(document, username)}
+
+
+@app.get("/api/stories")
+async def list_stories(username: Annotated[str, Depends(get_current_username)]):
+    now = _story_now()
+    await _cleanup_expired_stories(now)
+    try:
+        stories = await story_collection.find(
+            {"expires_at": {"$gt": now}},
+            {"image": 0},
+        ).sort("created_at", 1).to_list(length=500)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải story.") from exc
+
+    groups_by_user: dict[str, list[dict]] = {}
+    for story in stories:
+        owner = story.get("username", "")
+        if owner:
+            groups_by_user.setdefault(owner, []).append(story)
+
+    avatars: dict[str, str] = {}
+    if groups_by_user:
+        try:
+            owners = await user_collection.find(
+                {"username": {"$in": list(groups_by_user)}},
+                {"username": 1, "avatar_url": 1, "_id": 0},
+            ).to_list(length=500)
+            avatars = {owner["username"]: owner.get("avatar_url", "") for owner in owners}
+        except PyMongoError:
+            avatars = {}
+
+    groups = []
+    for owner, owner_stories in groups_by_user.items():
+        presented = [present_story(story, username) for story in owner_stories]
+        latest = max(
+            (_as_utc(story.get("created_at")) or now for story in owner_stories),
+            default=now,
+        )
+        groups.append({
+            "username": owner,
+            "avatar_url": avatars.get(owner, ""),
+            "is_me": owner == username,
+            "has_unseen": any(not item["seen"] for item in presented),
+            "latest_at": latest.isoformat(),
+            "stories": presented,
+        })
+    # Của mình đầu tiên, rồi nhóm còn story chưa xem, mới nhất trước.
+    groups.sort(key=lambda group: group["latest_at"], reverse=True)
+    groups.sort(key=lambda group: (not group["is_me"], not group["has_unseen"]))
+    return {"groups": groups}
+
+
+@app.get("/api/stories/{story_id}")
+async def get_story(
+    story_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    story = await _get_live_story(story_id)
+    return {"story": present_story(story, username, include_viewers=True)}
+
+
+@app.get("/api/stories/{story_id}/image")
+async def get_story_image(
+    story_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    story = await _get_live_story(story_id)
+    image_data = story.get("image")
+    if not image_data:
+        raise HTTPException(status_code=404, detail="Không tìm thấy ảnh story.")
+    return Response(
+        content=bytes(image_data),
+        media_type=story.get("content_type", "image/jpeg"),
+        headers={
+            "Cache-Control": "private, max-age=3600",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.post("/api/stories/{story_id}/view")
+async def mark_story_viewed(
+    story_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    story = await _get_live_story(story_id)
+    if story.get("username") == username:
+        return {
+            "status": "ok",
+            "seen": True,
+            "view_count": len(story.get("viewers", [])),
+        }
+    try:
+        await story_collection.update_one(
+            {"_id": story["_id"]},
+            {"$addToSet": {"viewers": username}},
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể ghi nhận lượt xem story.") from exc
+    return {"status": "ok", "seen": True}
+
+
+@app.delete("/api/stories/{story_id}")
+async def delete_story(
+    story_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    story = await _get_live_story(story_id)
+    if story.get("username") != username:
+        raise HTTPException(status_code=403, detail="Bạn chỉ có thể xóa story của mình.")
+    try:
+        await story_collection.delete_one({"_id": story["_id"]})
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể xóa story.") from exc
+    await manager.broadcast_to_inboxes(
+        {"type": "story_deleted", "username": username, "story_id": story_id},
+        exclude_username=username,
+    )
+    return {"status": "ok"}
 
 
 UPLOAD_TYPES = {

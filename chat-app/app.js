@@ -454,6 +454,7 @@ function setAuthenticated(username, token, isAdmin, newRefreshToken = "") {
     loginScreen.classList.add("hidden");
     chatScreen.classList.remove("hidden");
     connectInboxSocket();
+    loadStories();
     loadUsersList();
     loadGroupsList();
     loadChatState();
@@ -482,6 +483,7 @@ function connectInboxSocket() {
             return;
         }
         if (data.type === "call_signal") handleCallSignal(data);
+        if (data.type === "story_new" || data.type === "story_deleted") scheduleStoryReload();
     };
     channel.onclose = () => {
         clearInterval(heartbeat);
@@ -507,6 +509,7 @@ function signOut(reload = true) {
         channel.close();
     }
     closeCamera();
+    resetStoryState();
     finishVideoCall();
     resetMusicSyncSession(true);
     if (musicYouTubeFrame) {
@@ -6545,4 +6548,570 @@ if (accessToken) {
     });
 } else {
     showLogin();
+}
+// ============================================================
+// STORY 24 GIỜ — chụp/chọn ảnh đăng story, xem toàn màn hình
+// ============================================================
+const storyBar = document.getElementById("story-bar");
+const storyComposerModal = document.getElementById("story-composer-modal");
+const storyComposerChoices = document.getElementById("story-composer-choices");
+const storyTakePhotoButton = document.getElementById("story-take-photo-btn");
+const storyPickPhotoButton = document.getElementById("story-pick-photo-btn");
+const storyFileInput = document.getElementById("story-file-input");
+const storyCameraPreview = document.getElementById("story-camera-preview");
+const storyPhotoPreview = document.getElementById("story-photo-preview");
+const storyCanvas = document.getElementById("story-canvas");
+const storyCaptionInput = document.getElementById("story-caption-input");
+const storyComposerStatus = document.getElementById("story-composer-status");
+const storyComposerCancelButton = document.getElementById("story-composer-cancel-btn");
+const storyRetakeButton = document.getElementById("story-retake-btn");
+const storyCaptureButton = document.getElementById("story-capture-btn");
+const storyPostButton = document.getElementById("story-post-btn");
+const storyViewer = document.getElementById("story-viewer");
+const storyProgress = document.getElementById("story-progress");
+const storyViewerAvatar = document.getElementById("story-viewer-avatar");
+const storyViewerName = document.getElementById("story-viewer-name");
+const storyViewerTime = document.getElementById("story-viewer-time");
+const storyViewerViews = document.getElementById("story-viewer-views");
+const storyViewerDeleteButton = document.getElementById("story-viewer-delete-btn");
+const storyViewerCloseButton = document.getElementById("story-viewer-close-btn");
+const storyViewerImage = document.getElementById("story-viewer-image");
+const storyViewerCaption = document.getElementById("story-viewer-caption");
+const STORY_VIEW_MS = 5000;
+const STORY_MAX_IMAGE_BYTES = 1400 * 1024;
+
+let storyGroups = [];
+let storyReloadTimer = null;
+const storyImageUrls = new Map();
+let storyComposerStream = null;
+let storyComposerBlob = null;
+let storyComposerPreviewUrl = "";
+const storyViewerState = {
+    groupIndex: -1,
+    storyIndex: -1,
+    rafId: 0,
+    startedAt: 0,
+    elapsedBeforePause: 0,
+    paused: false,
+    pressStartedAt: 0,
+};
+
+function storyTimeAgo(isoTime) {
+    const then = Date.parse(isoTime || "");
+    if (!Number.isFinite(then)) return "";
+    const seconds = Math.max(0, Math.floor((Date.now() - then) / 1000));
+    if (seconds < 60) return "vừa xong";
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return `${minutes} phút trước`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours} giờ trước`;
+    return `${Math.floor(hours / 24)} ngày trước`;
+}
+
+async function loadStories() {
+    if (!currentUsername || !accessToken || !storyBar) return;
+    try {
+        const data = await apiFetch("/stories");
+        storyGroups = Array.isArray(data.groups) ? data.groups : [];
+        renderStoryBar();
+    } catch (error) {
+        console.error("Không thể tải story:", error);
+    }
+}
+
+function scheduleStoryReload() {
+    if (storyReloadTimer) clearTimeout(storyReloadTimer);
+    storyReloadTimer = setTimeout(() => {
+        storyReloadTimer = null;
+        loadStories();
+    }, 400);
+}
+
+function renderStoryBar() {
+    if (!storyBar) return;
+    storyBar.replaceChildren();
+    const ownGroup = storyGroups.find((group) => group.is_me) || null;
+    const ordered = [
+        ownGroup || { username: currentUsername, avatar_url: "", is_me: true, has_unseen: false, stories: [] },
+        ...storyGroups.filter((group) => !group.is_me),
+    ];
+    ordered.forEach((group) => {
+        const item = document.createElement("div");
+        item.className = `story-bar-item${group.has_unseen ? " has-unseen" : ""}`;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "story-bar-item";
+        button.style.width = "auto";
+        button.title = group.is_me
+            ? (group.stories.length ? "Xem story của bạn" : "Đăng story")
+            : `Xem story của ${group.username}`;
+        button.setAttribute("aria-label", button.title);
+        const ring = document.createElement("span");
+        ring.className = `story-ring${group.stories.length && !group.has_unseen ? " seen" : ""}`;
+        if (group.avatar_url) {
+            const avatar = document.createElement("img");
+            avatar.alt = "";
+            setAvatarImage(avatar, group.avatar_url);
+            ring.append(avatar);
+        } else {
+            const initial = document.createElement("span");
+            initial.className = "story-avatar-initial";
+            initial.textContent = (group.username || "?").charAt(0).toUpperCase();
+            ring.append(initial);
+        }
+        if (group.is_me) {
+            const badge = document.createElement("span");
+            badge.className = "story-add-badge";
+            badge.textContent = "+";
+            badge.title = "Đăng story";
+            badge.addEventListener("click", (event) => {
+                event.stopPropagation();
+                openStoryComposer();
+            });
+            ring.append(badge);
+        }
+        const name = document.createElement("span");
+        name.className = "story-bar-name";
+        name.textContent = group.is_me ? "Story của bạn" : group.username;
+        button.append(ring, name);
+        button.addEventListener("click", () => {
+            if (group.is_me && !group.stories.length) {
+                openStoryComposer();
+                return;
+            }
+            openStoryViewer(group.username);
+        });
+        item.append(button);
+        storyBar.append(item);
+    });
+}
+
+async function storyImageObjectUrl(story) {
+    if (storyImageUrls.has(story.id)) return storyImageUrls.get(story.id);
+    const response = await fetch(`${API_URL}/stories/${encodeURIComponent(story.id)}/image`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!response.ok) throw new Error("Không thể tải ảnh story.");
+    const url = URL.createObjectURL(await response.blob());
+    storyImageUrls.set(story.id, url);
+    return url;
+}
+
+// ---------- Đăng story ----------
+function setStoryComposerStatus(message) {
+    if (storyComposerStatus) storyComposerStatus.textContent = message || "";
+}
+
+function stopStoryCamera() {
+    storyComposerStream?.getTracks().forEach((track) => track.stop());
+    storyComposerStream = null;
+    if (storyCameraPreview) storyCameraPreview.srcObject = null;
+}
+
+function resetStoryComposer() {
+    stopStoryCamera();
+    storyComposerBlob = null;
+    if (storyComposerPreviewUrl) URL.revokeObjectURL(storyComposerPreviewUrl);
+    storyComposerPreviewUrl = "";
+    if (storyPhotoPreview) {
+        storyPhotoPreview.removeAttribute("src");
+        storyPhotoPreview.classList.add("hidden");
+    }
+    storyCameraPreview?.classList.add("hidden");
+    storyComposerChoices?.classList.remove("hidden");
+    storyCaptionInput?.classList.add("hidden");
+    if (storyCaptionInput) storyCaptionInput.value = "";
+    storyCaptureButton?.classList.add("hidden");
+    storyRetakeButton?.classList.add("hidden");
+    storyPostButton?.classList.add("hidden");
+    if (storyPostButton) storyPostButton.disabled = false;
+    if (storyFileInput) storyFileInput.value = "";
+    setStoryComposerStatus("");
+}
+
+function openStoryComposer() {
+    if (!storyComposerModal) return;
+    resetStoryComposer();
+    storyComposerModal.classList.remove("hidden");
+}
+
+function closeStoryComposer() {
+    resetStoryComposer();
+    storyComposerModal?.classList.add("hidden");
+}
+
+function showStoryPreview(blob) {
+    storyComposerBlob = blob;
+    if (storyComposerPreviewUrl) URL.revokeObjectURL(storyComposerPreviewUrl);
+    storyComposerPreviewUrl = URL.createObjectURL(blob);
+    stopStoryCamera();
+    storyCameraPreview?.classList.add("hidden");
+    storyComposerChoices?.classList.add("hidden");
+    if (storyPhotoPreview) {
+        storyPhotoPreview.src = storyComposerPreviewUrl;
+        storyPhotoPreview.classList.remove("hidden");
+    }
+    storyCaptionInput?.classList.remove("hidden");
+    storyCaptureButton?.classList.add("hidden");
+    storyRetakeButton?.classList.remove("hidden");
+    storyPostButton?.classList.remove("hidden");
+    setStoryComposerStatus("");
+}
+
+async function compressStoryImage(source, sourceWidth, sourceHeight) {
+    // Nén phía client: cạnh dài tối đa 1280, JPEG, hạ chất lượng dần
+    // cho tới khi dưới giới hạn máy chủ 1,5 MB.
+    let scale = Math.min(1, 1280 / Math.max(sourceWidth, sourceHeight));
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+        const width = Math.max(1, Math.round(sourceWidth * scale));
+        const height = Math.max(1, Math.round(sourceHeight * scale));
+        storyCanvas.width = width;
+        storyCanvas.height = height;
+        const context = storyCanvas.getContext("2d");
+        if (!context) throw new Error("Không thể xử lý ảnh trên trình duyệt này.");
+        context.drawImage(source, 0, 0, width, height);
+        const quality = Math.max(0.5, 0.85 - attempt * 0.1);
+        const blob = await new Promise((resolve) => storyCanvas.toBlob(resolve, "image/jpeg", quality));
+        if (!blob) throw new Error("Không thể tạo ảnh story. Vui lòng thử lại.");
+        if (blob.size <= STORY_MAX_IMAGE_BYTES) return blob;
+        scale *= 0.75;
+    }
+    throw new Error("Ảnh quá lớn. Hãy chọn ảnh nhỏ hơn.");
+}
+
+async function startStoryCamera() {
+    if (!navigator.mediaDevices?.getUserMedia) {
+        showToast("Trình duyệt không hỗ trợ camera hoặc trang chưa được mở qua HTTPS.", "error");
+        return;
+    }
+    try {
+        storyComposerStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: "environment" },
+            audio: false,
+        });
+        storyCameraPreview.srcObject = storyComposerStream;
+        await storyCameraPreview.play();
+        storyComposerChoices?.classList.add("hidden");
+        storyPhotoPreview?.classList.add("hidden");
+        storyCaptionInput?.classList.add("hidden");
+        storyPostButton?.classList.add("hidden");
+        storyRetakeButton?.classList.add("hidden");
+        storyCameraPreview.classList.remove("hidden");
+        storyCaptureButton?.classList.remove("hidden");
+        setStoryComposerStatus("");
+    } catch (error) {
+        stopStoryCamera();
+        showToast("Không thể mở camera. Hãy kiểm tra quyền truy cập camera và thử lại.", "error");
+    }
+}
+
+storyTakePhotoButton?.addEventListener("click", startStoryCamera);
+storyPickPhotoButton?.addEventListener("click", () => storyFileInput?.click());
+storyFileInput?.addEventListener("change", async () => {
+    const file = storyFileInput.files?.[0];
+    if (!file) return;
+    setStoryComposerStatus("Đang xử lý ảnh...");
+    try {
+        const bitmap = await createImageBitmap(file);
+        const blob = await compressStoryImage(bitmap, bitmap.width, bitmap.height);
+        bitmap.close?.();
+        showStoryPreview(blob);
+    } catch (error) {
+        setStoryComposerStatus("");
+        showToast(error.message || "Không thể đọc ảnh đã chọn.", "error");
+    }
+});
+storyCaptureButton?.addEventListener("click", async () => {
+    if (!storyCameraPreview?.videoWidth) {
+        showToast("Camera chưa sẵn sàng. Vui lòng thử lại.", "error");
+        return;
+    }
+    try {
+        const blob = await compressStoryImage(
+            storyCameraPreview,
+            storyCameraPreview.videoWidth,
+            storyCameraPreview.videoHeight,
+        );
+        showStoryPreview(blob);
+    } catch (error) {
+        showToast(error.message || "Không thể chụp ảnh. Vui lòng thử lại.", "error");
+    }
+});
+storyRetakeButton?.addEventListener("click", () => {
+    resetStoryComposer();
+});
+storyComposerCancelButton?.addEventListener("click", closeStoryComposer);
+storyComposerModal?.addEventListener("click", (event) => {
+    if (event.target === storyComposerModal) closeStoryComposer();
+});
+storyPostButton?.addEventListener("click", async () => {
+    if (!storyComposerBlob) return;
+    storyPostButton.disabled = true;
+    setStoryComposerStatus("Đang đăng story...");
+    try {
+        const formData = new FormData();
+        formData.append("file", new File([storyComposerBlob], `story-${Date.now()}.jpg`, { type: "image/jpeg" }));
+        formData.append("caption", (storyCaptionInput?.value || "").trim());
+        await apiFetch("/stories", { method: "POST", body: formData });
+        closeStoryComposer();
+        showToast("Đã đăng story. Story sẽ tự hết hạn sau 24 giờ.");
+        await loadStories();
+    } catch (error) {
+        setStoryComposerStatus("");
+        showToast(error.message || "Không thể đăng story.", "error");
+    } finally {
+        if (storyPostButton) storyPostButton.disabled = false;
+    }
+});
+
+// ---------- Xem story ----------
+function currentStoryGroup() {
+    return storyGroups[storyViewerState.groupIndex] || null;
+}
+
+function currentStory() {
+    return currentStoryGroup()?.stories?.[storyViewerState.storyIndex] || null;
+}
+
+function stopStoryProgress() {
+    if (storyViewerState.rafId) cancelAnimationFrame(storyViewerState.rafId);
+    storyViewerState.rafId = 0;
+}
+
+function renderStoryProgress(elapsedMs) {
+    const group = currentStoryGroup();
+    if (!group || !storyProgress) return;
+    storyProgress.replaceChildren();
+    group.stories.forEach((story, index) => {
+        const segment = document.createElement("span");
+        segment.className = "story-progress-segment";
+        const fill = document.createElement("span");
+        fill.className = "story-progress-fill";
+        fill.style.display = "block";
+        if (index < storyViewerState.storyIndex) fill.style.width = "100%";
+        else if (index === storyViewerState.storyIndex) {
+            fill.style.width = `${Math.min(100, (elapsedMs / STORY_VIEW_MS) * 100)}%`;
+        }
+        segment.append(fill);
+        storyProgress.append(segment);
+    });
+}
+
+function tickStoryProgress() {
+    if (storyViewerState.paused) return;
+    const elapsed = storyViewerState.elapsedBeforePause + (performance.now() - storyViewerState.startedAt);
+    renderStoryProgress(elapsed);
+    if (elapsed >= STORY_VIEW_MS) {
+        advanceStory(1);
+        return;
+    }
+    storyViewerState.rafId = requestAnimationFrame(tickStoryProgress);
+}
+
+function startStoryTimer() {
+    stopStoryProgress();
+    storyViewerState.elapsedBeforePause = 0;
+    storyViewerState.startedAt = performance.now();
+    storyViewerState.paused = false;
+    storyViewerState.rafId = requestAnimationFrame(tickStoryProgress);
+}
+
+function pauseStoryTimer() {
+    if (storyViewerState.paused) return;
+    storyViewerState.elapsedBeforePause += performance.now() - storyViewerState.startedAt;
+    storyViewerState.paused = true;
+    stopStoryProgress();
+    renderStoryProgress(storyViewerState.elapsedBeforePause);
+}
+
+function resumeStoryTimer() {
+    if (!storyViewerState.paused) return;
+    storyViewerState.paused = false;
+    storyViewerState.startedAt = performance.now();
+    storyViewerState.rafId = requestAnimationFrame(tickStoryProgress);
+}
+
+async function showCurrentStory() {
+    const group = currentStoryGroup();
+    const story = currentStory();
+    if (!group || !story) {
+        closeStoryViewer();
+        return;
+    }
+    if (storyViewerName) storyViewerName.textContent = group.is_me ? "Story của bạn" : group.username;
+    if (storyViewerTime) storyViewerTime.textContent = storyTimeAgo(story.created_at);
+    if (storyViewerAvatar) {
+        if (group.avatar_url) {
+            storyViewerAvatar.classList.remove("hidden");
+            setAvatarImage(storyViewerAvatar, group.avatar_url);
+        } else {
+            storyViewerAvatar.classList.add("hidden");
+            let initial = document.getElementById("story-viewer-avatar-initial");
+            if (!initial) {
+                initial = document.createElement("span");
+                initial.id = "story-viewer-avatar-initial";
+                initial.className = "story-viewer-avatar-initial";
+                storyViewerAvatar.after(initial);
+            }
+            initial.textContent = (group.username || "?").charAt(0).toUpperCase();
+            initial.classList.remove("hidden");
+        }
+        if (group.avatar_url) {
+            document.getElementById("story-viewer-avatar-initial")?.classList.add("hidden");
+        }
+    }
+    if (group.is_me) {
+        // Lượt xem có thể đã tăng từ lúc tải thanh story: hỏi lại máy chủ.
+        apiFetch(`/stories/${encodeURIComponent(story.id)}`)
+            .then((data) => {
+                if (currentStory()?.id !== story.id) return;
+                story.view_count = data.story?.view_count ?? story.view_count;
+                if (storyViewerViews && typeof story.view_count === "number") {
+                    storyViewerViews.textContent = `👁 ${story.view_count} lượt xem`;
+                    storyViewerViews.classList.remove("hidden");
+                }
+            })
+            .catch(() => { /* giữ số đã có */ });
+    }
+    if (storyViewerViews) {
+        const showViews = group.is_me && typeof story.view_count === "number";
+        storyViewerViews.classList.toggle("hidden", !showViews);
+        if (showViews) storyViewerViews.textContent = `👁 ${story.view_count} lượt xem`;
+    }
+    storyViewerDeleteButton?.classList.toggle("hidden", !group.is_me);
+    if (storyViewerCaption) {
+        storyViewerCaption.textContent = story.caption || "";
+        storyViewerCaption.classList.toggle("hidden", !story.caption);
+    }
+    renderStoryProgress(0);
+    startStoryTimer();
+    try {
+        const url = await storyImageObjectUrl(story);
+        if (currentStory()?.id === story.id && storyViewerImage) storyViewerImage.src = url;
+    } catch (error) {
+        console.error("Không thể tải ảnh story:", error);
+        showToast("Không thể tải ảnh story.", "error");
+    }
+    if (!group.is_me && !story.seen) {
+        story.seen = true;
+        group.has_unseen = group.stories.some((item) => !item.seen);
+        renderStoryBar();
+        apiFetch(`/stories/${encodeURIComponent(story.id)}/view`, { method: "POST" })
+            .catch((error) => console.error("Không thể ghi nhận lượt xem story:", error));
+    }
+}
+
+function openStoryViewer(username) {
+    const groupIndex = storyGroups.findIndex((group) => group.username === username);
+    if (groupIndex < 0 || !storyGroups[groupIndex].stories.length) return;
+    storyViewerState.groupIndex = groupIndex;
+    const firstUnseen = storyGroups[groupIndex].stories.findIndex((story) => !story.seen);
+    storyViewerState.storyIndex = firstUnseen >= 0 ? firstUnseen : 0;
+    storyViewer?.classList.remove("hidden");
+    showCurrentStory();
+}
+
+function closeStoryViewer() {
+    stopStoryProgress();
+    storyViewerState.groupIndex = -1;
+    storyViewerState.storyIndex = -1;
+    storyViewerState.paused = false;
+    storyViewer?.classList.add("hidden");
+    if (storyViewerImage) storyViewerImage.removeAttribute("src");
+}
+
+function advanceStory(direction) {
+    const group = currentStoryGroup();
+    if (!group) {
+        closeStoryViewer();
+        return;
+    }
+    const nextIndex = storyViewerState.storyIndex + direction;
+    if (nextIndex >= 0 && nextIndex < group.stories.length) {
+        storyViewerState.storyIndex = nextIndex;
+        showCurrentStory();
+        return;
+    }
+    // Hết story của người này: chuyển sang người kế tiếp/trước đó còn story.
+    let nextGroup = storyViewerState.groupIndex + direction;
+    while (nextGroup >= 0 && nextGroup < storyGroups.length && !storyGroups[nextGroup].stories.length) {
+        nextGroup += direction;
+    }
+    if (nextGroup < 0 || nextGroup >= storyGroups.length) {
+        closeStoryViewer();
+        return;
+    }
+    storyViewerState.groupIndex = nextGroup;
+    storyViewerState.storyIndex = direction > 0 ? 0 : storyGroups[nextGroup].stories.length - 1;
+    showCurrentStory();
+}
+
+function bindStoryZone(element, direction) {
+    if (!element) return;
+    element.addEventListener("pointerdown", (event) => {
+        event.preventDefault();
+        storyViewerState.pressStartedAt = performance.now();
+        pauseStoryTimer();
+    });
+    element.addEventListener("pointerup", (event) => {
+        event.preventDefault();
+        const heldMs = performance.now() - storyViewerState.pressStartedAt;
+        if (heldMs < 250) advanceStory(direction);
+        else resumeStoryTimer();
+    });
+    element.addEventListener("pointerleave", () => {
+        if (storyViewerState.paused) resumeStoryTimer();
+    });
+}
+bindStoryZone(document.getElementById("story-viewer-prev"), -1);
+bindStoryZone(document.getElementById("story-viewer-next"), 1);
+storyViewerCloseButton?.addEventListener("click", closeStoryViewer);
+storyViewerDeleteButton?.addEventListener("click", async () => {
+    const story = currentStory();
+    if (!story) return;
+    pauseStoryTimer();
+    if (!window.confirm("Xóa story này? Mọi người sẽ không xem được nữa.")) {
+        resumeStoryTimer();
+        return;
+    }
+    try {
+        await apiFetch(`/stories/${encodeURIComponent(story.id)}`, { method: "DELETE" });
+        const cachedUrl = storyImageUrls.get(story.id);
+        if (cachedUrl) {
+            URL.revokeObjectURL(cachedUrl);
+            storyImageUrls.delete(story.id);
+        }
+        showToast("Đã xóa story.");
+        const group = currentStoryGroup();
+        const deletedIndex = storyViewerState.storyIndex;
+        await loadStories();
+        const refreshedIndex = storyGroups.findIndex((item) => item.username === group?.username);
+        if (refreshedIndex < 0 || !storyGroups[refreshedIndex].stories.length) {
+            closeStoryViewer();
+            return;
+        }
+        storyViewerState.groupIndex = refreshedIndex;
+        storyViewerState.storyIndex = Math.min(deletedIndex, storyGroups[refreshedIndex].stories.length - 1);
+        showCurrentStory();
+    } catch (error) {
+        showToast(error.message || "Không thể xóa story.", "error");
+        resumeStoryTimer();
+    }
+});
+document.addEventListener("keydown", (event) => {
+    if (!storyViewer || storyViewer.classList.contains("hidden")) return;
+    if (event.key === "Escape") closeStoryViewer();
+    else if (event.key === "ArrowRight") advanceStory(1);
+    else if (event.key === "ArrowLeft") advanceStory(-1);
+});
+
+function resetStoryState() {
+    if (storyReloadTimer) clearTimeout(storyReloadTimer);
+    storyReloadTimer = null;
+    closeStoryViewer();
+    closeStoryComposer();
+    storyGroups = [];
+    storyImageUrls.forEach((url) => URL.revokeObjectURL(url));
+    storyImageUrls.clear();
+    storyBar?.replaceChildren();
 }

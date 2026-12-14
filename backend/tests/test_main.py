@@ -2839,5 +2839,254 @@ class PublicConfigTests(unittest.IsolatedAsyncioTestCase):
             )
 
 
+class FakeStoryCursor:
+    def __init__(self, documents):
+        self.documents = documents
+
+    def sort(self, key, direction):
+        self.documents.sort(key=lambda doc: doc.get(key), reverse=direction < 0)
+        return self
+
+    async def to_list(self, length):
+        return self.documents[:length]
+
+
+def _story_query_matches(document, query):
+    for key, condition in query.items():
+        value = document.get(key)
+        if isinstance(condition, dict):
+            for operator, operand in condition.items():
+                if operator == "$gt" and not (value is not None and value > operand):
+                    return False
+                if operator == "$lte" and not (value is not None and value <= operand):
+                    return False
+                if operator == "$in" and value not in operand:
+                    return False
+        elif value != condition:
+            return False
+    return True
+
+
+class FakeStoryCollection:
+    """Collection giả lập tối thiểu cho story (không cần Mongo thật)."""
+
+    def __init__(self, documents=None):
+        self.documents = list(documents or [])
+
+    async def insert_one(self, document):
+        from bson import ObjectId
+
+        document = dict(document)
+        document["_id"] = ObjectId()
+        self.documents.append(document)
+
+        class Result:
+            inserted_id = document["_id"]
+
+        return Result()
+
+    async def find_one(self, query, projection=None):
+        for document in self.documents:
+            if _story_query_matches(document, query):
+                return dict(document)
+        return None
+
+    def find(self, query, projection=None):
+        matched = []
+        for document in self.documents:
+            if not _story_query_matches(document, query):
+                continue
+            item = dict(document)
+            if projection:
+                if any(value == 0 for value in projection.values()):
+                    for key, value in projection.items():
+                        if value == 0:
+                            item.pop(key, None)
+                else:
+                    item = {
+                        key: item[key]
+                        for key, value in projection.items()
+                        if value == 1 and key in item
+                    }
+            matched.append(item)
+        return FakeStoryCursor(matched)
+
+    async def count_documents(self, query):
+        return sum(1 for doc in self.documents if _story_query_matches(doc, query))
+
+    async def update_one(self, query, update):
+        for document in self.documents:
+            if _story_query_matches(document, query):
+                for key, value in update.get("$addToSet", {}).items():
+                    values = document.setdefault(key, [])
+                    if value not in values:
+                        values.append(value)
+                return
+        raise AssertionError("update_one không khớp tài liệu nào")
+
+    async def delete_one(self, query):
+        self.documents = [
+            doc for doc in self.documents if not _story_query_matches(doc, query)
+        ]
+
+    async def delete_many(self, query):
+        self.documents = [
+            doc for doc in self.documents if not _story_query_matches(doc, query)
+        ]
+
+
+class FakeUpload:
+    def __init__(self, data, content_type="image/jpeg"):
+        self._buffer = io.BytesIO(data)
+        self.content_type = content_type
+        self.filename = "story.jpg"
+
+    async def read(self, size=-1):
+        return self._buffer.read(size)
+
+    async def close(self):
+        self._buffer.close()
+
+
+JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+
+
+def _story_document(username, *, hours_ago=1, viewers=None, caption=""):
+    import datetime
+
+    created = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours_ago)
+    from bson import ObjectId
+
+    return {
+        "_id": ObjectId(),
+        "username": username,
+        "caption": caption,
+        "image": JPEG_BYTES,
+        "content_type": "image/jpeg",
+        "created_at": created,
+        "expires_at": created + datetime.timedelta(hours=24),
+        "viewers": list(viewers or []),
+    }
+
+
+class StoryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.stories = FakeStoryCollection()
+        self.users = FakeStoryCollection([
+            {"username": "alice", "avatar_url": ""},
+            {"username": "bob", "avatar_url": ""},
+        ])
+        self.broadcast = AsyncMock()
+        self.patches = [
+            patch.object(main, "story_collection", self.stories),
+            patch.object(main, "user_collection", self.users),
+            patch.object(main.manager, "broadcast_to_inboxes", self.broadcast),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self.patches:
+            item.stop()
+
+    async def test_create_story_stores_image_and_broadcasts(self):
+        result = await main.create_story(FakeUpload(JPEG_BYTES), "alice", "  Giá vàng hôm nay  ")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["story"]["caption"], "Giá vàng hôm nay")
+        self.assertTrue(result["story"]["is_mine"])
+        self.assertEqual(result["story"]["view_count"], 0)
+        self.assertEqual(len(self.stories.documents), 1)
+        stored = self.stories.documents[0]
+        self.assertEqual(stored["image"], JPEG_BYTES)
+        lifetime = stored["expires_at"] - stored["created_at"]
+        self.assertEqual(lifetime.total_seconds(), 24 * 60 * 60)
+        self.broadcast.assert_awaited_once()
+        event = self.broadcast.await_args.args[0]
+        self.assertEqual(event["type"], "story_new")
+        self.assertEqual(self.broadcast.await_args.kwargs["exclude_username"], "alice")
+
+    async def test_create_story_rejects_non_image_and_oversized(self):
+        with self.assertRaises(HTTPException) as error:
+            await main.create_story(FakeUpload(b"not an image at all"), "alice", "")
+        self.assertEqual(error.exception.status_code, 400)
+        with self.assertRaises(HTTPException) as error:
+            await main.create_story(
+                FakeUpload(JPEG_BYTES, content_type="application/pdf"), "alice", ""
+            )
+        self.assertEqual(error.exception.status_code, 400)
+        oversized = b"\xff\xd8\xff" + b"\x00" * (main.MAX_STORY_IMAGE_BYTES + 1)
+        with self.assertRaises(HTTPException) as error:
+            await main.create_story(FakeUpload(oversized), "alice", "")
+        self.assertEqual(error.exception.status_code, 413)
+        self.assertEqual(self.stories.documents, [])
+
+    async def test_create_story_enforces_active_limit(self):
+        self.stories.documents = [
+            _story_document("alice", hours_ago=1)
+            for _ in range(main.MAX_ACTIVE_STORIES_PER_USER)
+        ]
+        with self.assertRaises(HTTPException) as error:
+            await main.create_story(FakeUpload(JPEG_BYTES), "alice", "")
+        self.assertEqual(error.exception.status_code, 429)
+
+    async def test_list_groups_own_first_and_filters_expired(self):
+        expired = _story_document("bob", hours_ago=25)
+        bob_story = _story_document("bob", hours_ago=2)
+        alice_story = _story_document("alice", hours_ago=3, viewers=["bob"])
+        self.stories.documents = [expired, bob_story, alice_story]
+        result = await main.list_stories("alice")
+        usernames = [group["username"] for group in result["groups"]]
+        self.assertEqual(usernames, ["alice", "bob"])
+        own, other = result["groups"]
+        self.assertTrue(own["is_me"])
+        self.assertEqual(own["stories"][0]["view_count"], 1)
+        self.assertTrue(other["has_unseen"])
+        self.assertIsNone(other["stories"][0]["view_count"])
+        self.assertFalse(other["stories"][0]["seen"])
+        # Story hết hạn bị dọn khỏi collection.
+        self.assertNotIn(expired["_id"], [doc["_id"] for doc in self.stories.documents])
+
+    async def test_view_marks_seen_once_and_owner_sees_count(self):
+        story = _story_document("alice")
+        self.stories.documents = [story]
+        await main.mark_story_viewed(str(story["_id"]), "bob")
+        await main.mark_story_viewed(str(story["_id"]), "bob")
+        self.assertEqual(self.stories.documents[0]["viewers"], ["bob"])
+        own_view = await main.mark_story_viewed(str(story["_id"]), "alice")
+        self.assertEqual(own_view["view_count"], 1)
+        detail = await main.get_story(str(story["_id"]), "alice")
+        self.assertEqual(detail["story"]["viewers"], ["bob"])
+        other_detail = await main.get_story(str(story["_id"]), "bob")
+        self.assertNotIn("viewers", other_detail["story"])
+        self.assertTrue(other_detail["story"]["seen"])
+
+    async def test_delete_only_own_story(self):
+        story = _story_document("alice")
+        self.stories.documents = [story]
+        with self.assertRaises(HTTPException) as error:
+            await main.delete_story(str(story["_id"]), "bob")
+        self.assertEqual(error.exception.status_code, 403)
+        result = await main.delete_story(str(story["_id"]), "alice")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(self.stories.documents, [])
+
+    async def test_expired_or_unknown_story_is_404(self):
+        expired = _story_document("alice", hours_ago=30)
+        self.stories.documents = [expired]
+        with self.assertRaises(HTTPException) as error:
+            await main.get_story(str(expired["_id"]), "bob")
+        self.assertEqual(error.exception.status_code, 404)
+        with self.assertRaises(HTTPException) as error:
+            await main.get_story_image("khong-phai-id", "bob")
+        self.assertEqual(error.exception.status_code, 404)
+
+    async def test_story_image_returns_bytes(self):
+        story = _story_document("alice")
+        self.stories.documents = [story]
+        response = await main.get_story_image(str(story["_id"]), "bob")
+        self.assertEqual(response.body, JPEG_BYTES)
+        self.assertEqual(response.media_type, "image/jpeg")
+
+
 if __name__ == "__main__":
     unittest.main()

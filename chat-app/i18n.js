@@ -620,6 +620,39 @@
         "Không thể khởi động lại ICE:": "Couldn't restart ICE:",
     });
 
+    Object.assign(EN, {
+        // Story 24 giờ
+        "Story 24 giờ": "24-hour stories",
+        "Story của bạn": "Your story",
+        "Đăng story": "Post story",
+        "Xem story của bạn": "View your story",
+        "Story hiển thị cho mọi người và tự hết hạn sau 24 giờ.": "Your story is visible to everyone and expires after 24 hours.",
+        "Chọn ảnh từ máy": "Choose a photo",
+        "Khung xem trước camera story": "Story camera preview",
+        "Ảnh story xem trước": "Story photo preview",
+        "Thêm chú thích (không bắt buộc)...": "Add a caption (optional)...",
+        "Chú thích story": "Story caption",
+        "Chụp lại": "Retake",
+        "Đang xử lý ảnh...": "Processing photo...",
+        "Đang đăng story...": "Posting story...",
+        "Đã đăng story. Story sẽ tự hết hạn sau 24 giờ.": "Story posted. It will expire after 24 hours.",
+        "Không thể đăng story.": "Couldn't post story.",
+        "Không thể đọc ảnh đã chọn.": "Couldn't read the selected photo.",
+        "Không thể tạo ảnh story. Vui lòng thử lại.": "Couldn't create the story photo. Please try again.",
+        "Không thể xử lý ảnh trên trình duyệt này.": "Couldn't process the photo in this browser.",
+        "Ảnh quá lớn. Hãy chọn ảnh nhỏ hơn.": "Photo is too large. Please choose a smaller one.",
+        "Xem story": "View story",
+        "Ảnh story": "Story photo",
+        "Xóa story": "Delete story",
+        "Đóng story": "Close story",
+        "Story trước": "Previous story",
+        "Story tiếp theo": "Next story",
+        "Xóa story này? Mọi người sẽ không xem được nữa.": "Delete this story? No one will be able to view it anymore.",
+        "Đã xóa story.": "Story deleted.",
+        "Không thể xóa story.": "Couldn't delete story.",
+        "Không thể tải ảnh story.": "Couldn't load story photo.",
+    });
+
     // Mẫu cho chuỗi động có biến (tên người, số đếm, thời gian tương đối...)
     const PATTERNS = [
         [/^(\d+) thành viên$/, "$1 members"],
@@ -682,6 +715,8 @@
         [/^(\d+) phút trước$/, "$1 minutes ago"],
         [/^(\d+) giờ trước$/, "$1 hours ago"],
         [/^(\d+) ngày trước$/, "$1 days ago"],
+        [/^Xem story của (.+)$/, "View $1's story"],
+        [/^👁 (\d+) lượt xem$/, "👁 $1 views"],
         [/^Hôm nay$/, "Today"],
         [/^Hôm qua$/, "Yesterday"],
     ];
