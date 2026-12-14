@@ -13,7 +13,7 @@ function showToast(message, type = "info") {
         return;
     }
 
-    toast.textContent = String(message);
+    toast.textContent = window.KaratI18n ? window.KaratI18n.t(String(message)) : String(message);
     toast.className = `app-toast ${type} show`;
     window.clearTimeout(toast.hideTimer);
     toast.hideTimer = window.setTimeout(() => {
@@ -840,7 +840,7 @@ async function loadChatState() {
         renderUsersList();
         document.title = state.total_unread
             ? `(${state.total_unread}) KaratChat`
-            : "Ứng dụng chat";
+            : (window.KaratI18n ? window.KaratI18n.t("KaratChat · Cộng đồng giá vàng") : "KaratChat");
     } catch (error) {
         console.error("Không thể tải trạng thái cuộc trò chuyện:", error);
     }
@@ -2006,7 +2006,7 @@ async function markChatRead(room) {
         renderUsersList();
         document.title = Object.values(unreadCounts).reduce((total, count) => total + count, 0)
             ? `(${Object.values(unreadCounts).reduce((total, count) => total + count, 0)}) KaratChat`
-            : "Ứng dụng chat";
+            : (window.KaratI18n ? window.KaratI18n.t("KaratChat · Cộng đồng giá vàng") : "KaratChat");
     } catch (error) {
         console.error("Không thể cập nhật tin đã đọc:", error);
     }
@@ -3433,7 +3433,7 @@ if (worldMemoryForm) {
 }
 
 async function deleteWorldMemory(memoryId) {
-    if (!confirm("Xóa kỷ niệm này khỏi thế giới chung?")) return;
+    if (!confirm(window.KaratI18n ? window.KaratI18n.t("Xóa kỷ niệm này khỏi thế giới chung?") : "Xóa kỷ niệm này khỏi thế giới chung?")) return;
     try {
         await apiFetch(`/world/${encodeURIComponent(currentTargetUser)}/memories/${encodeURIComponent(memoryId)}`, {
             method: "DELETE",
@@ -3448,7 +3448,7 @@ async function deleteWorldMemory(memoryId) {
 }
 
 function editMessage(messageId, oldContent) {
-    const newContent = prompt("Nhập nội dung mới:", oldContent.replace(/ \(đã sửa\)$/, ""));
+    const newContent = prompt(window.KaratI18n ? window.KaratI18n.t("Nhập nội dung mới:") : "Nhập nội dung mới:", oldContent.replace(/ \(đã sửa\)$/, ""));
     if (!newContent?.trim() || newContent.trim() === oldContent.replace(/ \(đã sửa\)$/, "")) return;
     if (socket?.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({
@@ -3460,7 +3460,7 @@ function editMessage(messageId, oldContent) {
 }
 
 function deleteMessage(messageId) {
-    if (confirm("Thu hồi tin nhắn này?") && socket?.readyState === WebSocket.OPEN) {
+    if (confirm(window.KaratI18n ? window.KaratI18n.t("Thu hồi tin nhắn này?") : "Thu hồi tin nhắn này?") && socket?.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: "delete_message", message_id: messageId }));
     }
 }

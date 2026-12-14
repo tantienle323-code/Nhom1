@@ -3506,3 +3506,13 @@ html[data-theme="light"] .gold-ticker-value.is-down { color: #c62f3b; }
     .leaderboard-row { grid-template-columns: 36px 1fr auto; }
     .leaderboard-stats { display: none; }
 }
+
+/* ===== Song ngữ VI/EN ===== */
+.lang-toggle { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; background: rgba(127, 152, 185, .16); border: 1px solid rgba(127, 152, 185, .35); }
+.lang-toggle button { border: 0; background: transparent; color: inherit; font: inherit; font-size: 12px; font-weight: 700; letter-spacing: .04em; padding: 4px 10px; border-radius: 999px; cursor: pointer; opacity: .65; }
+.lang-toggle button.active { background: var(--gold, #d8b45a); color: #14100a; opacity: 1; }
+.lang-toggle-login { position: absolute; top: 18px; right: 18px; z-index: 5; color: #dbe7f5; }
+html[data-theme="light"] .lang-toggle-login { color: #22344d; }
+.tg-auth-container { position: relative; }
+.lang-toggle-rail { flex-direction: column; margin: 6px auto 2px; }
+.lang-toggle-rail button { padding: 3px 7px; font-size: 11px; }
