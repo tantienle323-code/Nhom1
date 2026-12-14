@@ -6,9 +6,12 @@
     <title>KaratChat · Cộng đồng giá vàng</title>
     <script>
         // Áp dụng giao diện sáng/tối đã lưu trước khi CSS vẽ, tránh nhấp nháy.
+        // Lần đầu chưa chọn: theo chế độ sáng/tối của hệ thống.
         try {
+            const savedTheme = localStorage.getItem("chat_theme");
             document.documentElement.dataset.theme =
-                localStorage.getItem("chat_theme") === "light" ? "light" : "dark";
+                savedTheme === "light" || savedTheme === "dark" ? savedTheme
+                : (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
         } catch { document.documentElement.dataset.theme = "dark"; }
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -19,9 +22,12 @@
 <body>
     <!-- Màn hình đăng nhập / đăng ký -->
     <div id="login-screen" class="tg-auth-container">
-        <div class="lang-toggle lang-toggle-login" data-lang-toggle role="group" aria-label="Ngôn ngữ / Language">
-            <button type="button" data-lang-option="vi" aria-pressed="true">VI</button>
-            <button type="button" data-lang-option="en" aria-pressed="false">EN</button>
+        <div class="login-top-controls">
+            <button id="theme-toggle-login-btn" class="theme-toggle-login" data-theme-toggle type="button" aria-label="Chuyển giao diện sáng hoặc tối" aria-pressed="false" title="Giao diện sáng/tối">☀️</button>
+            <div class="lang-toggle lang-toggle-login" data-lang-toggle role="group" aria-label="Ngôn ngữ / Language">
+                <button type="button" data-lang-option="vi" aria-pressed="true">VI</button>
+                <button type="button" data-lang-option="en" aria-pressed="false">EN</button>
+            </div>
         </div>
         <div class="tg-auth-card">
             <section class="auth-showcase" aria-label="Giới thiệu KaratChat">
@@ -92,7 +98,7 @@
             <button id="rail-create-group-btn" class="app-rail-button" type="button" aria-label="Tìm và kết bạn bằng số điện thoại" title="Tìm bạn">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3.5 19v-1a5.5 5.5 0 0 1 11 0v1M18 8v6M15 11h6"/></svg>
             </button>
-            <button id="theme-toggle-btn" class="app-rail-button" type="button" aria-label="Chuyển giao diện sáng hoặc tối" title="Giao diện sáng/tối">☀️</button>
+            <button id="theme-toggle-btn" class="app-rail-button" data-theme-toggle type="button" aria-label="Chuyển giao diện sáng hoặc tối" aria-pressed="false" title="Giao diện sáng/tối">☀️</button>
             <div class="lang-toggle lang-toggle-rail" data-lang-toggle role="group" aria-label="Ngôn ngữ / Language">
                 <button type="button" data-lang-option="vi" aria-pressed="true" title="Tiếng Việt">VI</button>
                 <button type="button" data-lang-option="en" aria-pressed="false" title="English">EN</button>
@@ -725,6 +731,6 @@
         </section>
     </aside>
     <script src="i18n.js?v=20261214-song-ngu"></script>
-    <script src="app.js?v=20261214-song-ngu"></script>
+    <script src="app.js?v=20261214-sang-toi"></script>
 </body>
 </html>

@@ -3511,8 +3511,59 @@ html[data-theme="light"] .gold-ticker-value.is-down { color: #c62f3b; }
 .lang-toggle { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; background: rgba(127, 152, 185, .16); border: 1px solid rgba(127, 152, 185, .35); }
 .lang-toggle button { border: 0; background: transparent; color: inherit; font: inherit; font-size: 12px; font-weight: 700; letter-spacing: .04em; padding: 4px 10px; border-radius: 999px; cursor: pointer; opacity: .65; }
 .lang-toggle button.active { background: var(--gold, #d8b45a); color: #14100a; opacity: 1; }
-.lang-toggle-login { position: absolute; top: 18px; right: 18px; z-index: 5; color: #dbe7f5; }
+.login-top-controls { position: absolute; top: 18px; right: 18px; z-index: 5; display: inline-flex; align-items: center; gap: 8px; }
+.lang-toggle-login { color: #dbe7f5; }
 html[data-theme="light"] .lang-toggle-login { color: #22344d; }
+.theme-toggle-login {
+    width: 34px; height: 34px; border-radius: 999px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 16px; line-height: 1;
+    background: rgba(127, 152, 185, .16); border: 1px solid rgba(127, 152, 185, .35);
+    color: #dbe7f5; transition: background .18s var(--ease), transform .18s var(--ease);
+}
+.theme-toggle-login:hover { background: rgba(127, 152, 185, .3); transform: translateY(-1px); }
+html[data-theme="light"] .theme-toggle-login { color: #22344d; background: rgba(255, 255, 255, .65); border-color: rgba(30, 52, 84, .22); }
+html[data-theme="light"] .theme-toggle-login:hover { background: #ffffff; }
 .tg-auth-container { position: relative; }
 .lang-toggle-rail { flex-direction: column; margin: 6px auto 2px; }
 .lang-toggle-rail button { padding: 3px 7px; font-size: 11px; }
+
+/* ===== Vá tương phản chế độ sáng (14/12/2026) ===== */
+html[data-theme="light"] .tg-sidebar-brand h1 { color: var(--text-main); }
+html[data-theme="light"] .tg-sidebar-brand p, html[data-theme="light"] .tg-brand-status { color: var(--text-muted); }
+html[data-theme="light"] .lang-toggle-rail { color: #22344d; }
+html[data-theme="light"] .chat-welcome {
+    border-color: var(--line);
+    background:
+        radial-gradient(ellipse at 2% 5%, rgba(240, 185, 11, .14), transparent 42%),
+        linear-gradient(145deg, #ffffff, #eef3fa);
+    box-shadow: var(--shadow-soft);
+}
+html[data-theme="light"] .welcome-copy h2 { color: var(--text-main); }
+html[data-theme="light"] .welcome-copy > p:not(.welcome-eyebrow) { color: var(--text-muted); }
+html[data-theme="light"] .welcome-eyebrow { color: #a87400; }
+html[data-theme="light"] .welcome-hint { color: var(--text-muted); }
+html[data-theme="light"] .welcome-hint span { border-color: var(--line-strong); background: #ffffff; color: #245fc4; }
+html[data-theme="light"] .welcome-feature { border-color: var(--line); background: rgba(255, 255, 255, .85); }
+html[data-theme="light"] .welcome-feature h3 { color: var(--text-main); }
+html[data-theme="light"] .welcome-feature p { color: var(--text-muted); }
+html[data-theme="light"] .welcome-orbit { border-color: rgba(47, 107, 216, .22); }
+html[data-theme="light"] .chat-thread-empty { border-color: var(--line); background: linear-gradient(145deg, #ffffff, #eef3fa); }
+html[data-theme="light"] .chat-thread-empty h2 { color: var(--text-main); }
+html[data-theme="light"] .chat-thread-empty p { color: var(--text-muted); }
+html[data-theme="light"] .tg-empty-notice { border-color: var(--line); background: rgba(255, 255, 255, .92); color: var(--text-muted); }
+html[data-theme="light"] .conversation-quick-actions { border-bottom-color: #e3eaf3; }
+html[data-theme="light"] .conversation-quick-actions button { color: #54677f; }
+html[data-theme="light"] .conversation-quick-actions button:disabled { opacity: .55; }
+html[data-theme="light"] .conversation-info-section-title,
+html[data-theme="light"] .conversation-info-card h3 { color: var(--text-muted); }
+html[data-theme="light"] .gold-dashboard { background: var(--app-bg); }
+html[data-theme="light"] .gold-dashboard-header { background: var(--glass); color: var(--text-main); border-bottom-color: var(--line); }
+html[data-theme="light"] .gold-dashboard-loading { color: var(--text-muted); }
+html[data-theme="light"] .app-toast { background: rgba(255, 255, 255, .96); color: var(--text-main); }
+html[data-theme="light"] .app-toast.error { background: #fdf0f1; color: #8c1d28; }
+html[data-theme="light"] .leaderboard-row { background: rgba(255, 255, 255, .8); color: var(--text-main); }
+html[data-theme="light"] .msg.sent .content { color: #ffffff; }
+html[data-theme="light"] .tg-chat-item .info p, html[data-theme="light"] .tg-chat-item time { color: var(--text-muted); }
+html[data-theme="light"] .conversation-info-section-heading h3 { color: var(--text-muted); }
+html[data-theme="light"] .shared-content-status { color: var(--text-muted); }

@@ -1914,19 +1914,21 @@ document.getElementById("rail-files-btn")?.addEventListener("click", () => {
 });
 document.getElementById("rail-create-group-btn")?.addEventListener("click", () => openContactsModal("search"));
 document.getElementById("rail-settings-btn")?.addEventListener("click", () => myProfileBtn?.click());
-const themeToggleBtn = document.getElementById("theme-toggle-btn");
+const themeToggleBtns = document.querySelectorAll("[data-theme-toggle]");
 function syncThemeToggle() {
-    if (themeToggleBtn) {
-        themeToggleBtn.textContent = document.documentElement.dataset.theme === "light" ? "🌙" : "☀️";
-    }
+    const isLight = document.documentElement.dataset.theme === "light";
+    themeToggleBtns.forEach((btn) => {
+        btn.textContent = isLight ? "🌙" : "☀️";
+        btn.setAttribute("aria-pressed", String(isLight));
+    });
 }
 syncThemeToggle();
-themeToggleBtn?.addEventListener("click", () => {
+themeToggleBtns.forEach((btn) => btn.addEventListener("click", () => {
     const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
     document.documentElement.dataset.theme = next;
     try { localStorage.setItem(THEME_KEY, next); } catch { /* bỏ qua nếu storage bị chặn */ }
     syncThemeToggle();
-});
+}));
 
 const HISTORY_PAGE_SIZE = 50;
 const loadOlderBtn = document.getElementById("load-older-btn");
