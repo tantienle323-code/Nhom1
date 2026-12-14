@@ -2858,10 +2858,22 @@ def _story_query_matches(document, query):
             for operator, operand in condition.items():
                 if operator == "$gt" and not (value is not None and value > operand):
                     return False
+                if operator == "$gte" and not (value is not None and value >= operand):
+                    return False
+                if operator == "$lt" and not (value is not None and value < operand):
+                    return False
                 if operator == "$lte" and not (value is not None and value <= operand):
                     return False
                 if operator == "$in" and value not in operand:
                     return False
+                if operator == "$ne":
+                    # Mongo: khớp khi giá trị khác operand; với mảng là
+                    # "không chứa operand" (dùng cho toggle thích).
+                    if isinstance(value, list):
+                        if operand in value:
+                            return False
+                    elif value == operand:
+                        return False
         elif value != condition:
             return False
     return True
@@ -2915,14 +2927,25 @@ class FakeStoryCollection:
         return sum(1 for doc in self.documents if _story_query_matches(doc, query))
 
     async def update_one(self, query, update):
+        class Result:
+            modified_count = 0
+
         for document in self.documents:
             if _story_query_matches(document, query):
                 for key, value in update.get("$addToSet", {}).items():
                     values = document.setdefault(key, [])
                     if value not in values:
                         values.append(value)
-                return
-        raise AssertionError("update_one không khớp tài liệu nào")
+                for key, value in update.get("$pull", {}).items():
+                    values = document.get(key, [])
+                    document[key] = [item for item in values if item != value]
+                for key, value in update.get("$inc", {}).items():
+                    document[key] = (document.get(key) or 0) + value
+                for key, value in update.get("$set", {}).items():
+                    document[key] = value
+                Result.modified_count = 1
+                return Result()
+        return Result()
 
     async def delete_one(self, query):
         self.documents = [
@@ -3086,6 +3109,206 @@ class StoryTests(unittest.IsolatedAsyncioTestCase):
         response = await main.get_story_image(str(story["_id"]), "bob")
         self.assertEqual(response.body, JPEG_BYTES)
         self.assertEqual(response.media_type, "image/jpeg")
+
+
+def _feed_post_document(username, *, caption="Bài đăng", likes=None, comment_count=0, image=None):
+    import datetime
+
+    from bson import ObjectId
+
+    return {
+        "_id": ObjectId(),
+        "username": username,
+        "caption": caption,
+        "image": image,
+        "content_type": "image/jpeg" if image else "",
+        "created_at": datetime.datetime.now(datetime.timezone.utc),
+        "likes": list(likes or []),
+        "comment_count": comment_count,
+    }
+
+
+class FeedTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.posts = FakeStoryCollection()
+        self.comments = FakeStoryCollection()
+        self.users = FakeStoryCollection([
+            {"username": "alice", "avatar_url": "https://example.com/alice.png"},
+            {"username": "bob", "avatar_url": ""},
+            {"username": "carol", "avatar_url": ""},
+        ])
+        self.broadcast = AsyncMock()
+        self.patches = [
+            patch.object(main, "feed_post_collection", self.posts),
+            patch.object(main, "feed_comment_collection", self.comments),
+            patch.object(main, "user_collection", self.users),
+            patch.object(main.manager, "broadcast_to_inboxes", self.broadcast),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self.patches:
+            item.stop()
+
+    async def test_create_text_post_and_broadcast(self):
+        result = await main.create_feed_post("alice", "  Vàng hôm nay đẹp quá  ", None)
+        post = result["post"]
+        self.assertEqual(post["caption"], "Vàng hôm nay đẹp quá")
+        self.assertFalse(post["has_image"])
+        self.assertIsNone(post["image_url"])
+        self.assertTrue(post["is_mine"])
+        self.assertEqual(post["avatar_url"], "https://example.com/alice.png")
+        self.assertEqual(post["like_count"], 0)
+        self.assertEqual(len(self.posts.documents), 1)
+        event = self.broadcast.await_args.args[0]
+        self.assertEqual(event["type"], "feed_post_new")
+        self.assertEqual(self.broadcast.await_args.kwargs["exclude_username"], "alice")
+
+    async def test_create_image_post_stores_binary(self):
+        result = await main.create_feed_post("bob", "", FakeUpload(JPEG_BYTES))
+        post = result["post"]
+        self.assertTrue(post["has_image"])
+        self.assertEqual(post["image_url"], f"/api/feed/{post['id']}/image")
+        self.assertEqual(self.posts.documents[0]["image"], JPEG_BYTES)
+        response = await main.get_feed_post_image(post["id"], "alice")
+        self.assertEqual(response.body, JPEG_BYTES)
+        self.assertEqual(response.media_type, "image/jpeg")
+
+    async def test_create_post_rejects_empty_bad_and_oversized_image(self):
+        with self.assertRaises(HTTPException) as error:
+            await main.create_feed_post("alice", "   ", None)
+        self.assertEqual(error.exception.status_code, 400)
+        with self.assertRaises(HTTPException) as error:
+            await main.create_feed_post("alice", "", FakeUpload(b"not an image at all"))
+        self.assertEqual(error.exception.status_code, 400)
+        oversized = b"\xff\xd8\xff" + b"\x00" * (main.MAX_FEED_IMAGE_BYTES + 1)
+        with self.assertRaises(HTTPException) as error:
+            await main.create_feed_post("alice", "", FakeUpload(oversized))
+        self.assertEqual(error.exception.status_code, 413)
+        self.assertEqual(self.posts.documents, [])
+
+    async def test_create_post_daily_limit(self):
+        self.posts.documents = [
+            _feed_post_document("alice") for _ in range(main.MAX_FEED_POSTS_PER_DAY)
+        ]
+        with self.assertRaises(HTTPException) as error:
+            await main.create_feed_post("alice", "Thêm một bài", None)
+        self.assertEqual(error.exception.status_code, 429)
+        # Người khác không bị ảnh hưởng.
+        result = await main.create_feed_post("bob", "Bài của Bob", None)
+        self.assertEqual(result["status"], "ok")
+
+    async def test_list_feed_newest_first_with_cursor_pagination(self):
+        created = []
+        for index in range(5):
+            result = await main.create_feed_post("alice", f"Bài {index}", None)
+            created.append(result["post"]["id"])
+        page_one = await main.list_feed("bob", limit=2, cursor="")
+        self.assertEqual(
+            [post["id"] for post in page_one["posts"]],
+            [created[4], created[3]],
+        )
+        self.assertEqual(page_one["next_cursor"], created[3])
+        page_two = await main.list_feed("bob", limit=2, cursor=page_one["next_cursor"])
+        self.assertEqual(
+            [post["id"] for post in page_two["posts"]],
+            [created[2], created[1]],
+        )
+        page_three = await main.list_feed("bob", limit=2, cursor=page_two["next_cursor"])
+        self.assertEqual([post["id"] for post in page_three["posts"]], [created[0]])
+        self.assertIsNone(page_three["next_cursor"])
+        with self.assertRaises(HTTPException) as error:
+            await main.list_feed("bob", limit=2, cursor="khong-hop-le")
+        self.assertEqual(error.exception.status_code, 400)
+
+    async def test_like_toggle_counts_and_broadcast(self):
+        post = _feed_post_document("alice")
+        self.posts.documents = [post]
+        post_id = str(post["_id"])
+        liked = await main.toggle_feed_like(post_id, "bob")
+        self.assertEqual(liked, {"status": "ok", "liked": True, "like_count": 1})
+        # Thích lại cùng người thì bỏ thích, không đếm trùng.
+        unliked = await main.toggle_feed_like(post_id, "bob")
+        self.assertEqual(unliked, {"status": "ok", "liked": False, "like_count": 0})
+        await main.toggle_feed_like(post_id, "bob")
+        await main.toggle_feed_like(post_id, "carol")
+        listed = await main.list_feed("bob", limit=10, cursor="")
+        self.assertEqual(listed["posts"][0]["like_count"], 2)
+        self.assertTrue(listed["posts"][0]["liked_by_me"])
+        event = self.broadcast.await_args.args[0]
+        self.assertEqual(event["type"], "feed_post_liked")
+        self.assertEqual(event["like_count"], 2)
+
+    async def test_comment_create_list_and_count(self):
+        post = _feed_post_document("alice")
+        self.posts.documents = [post]
+        post_id = str(post["_id"])
+        result = await main.create_feed_comment(
+            post_id, "bob", main.FeedCommentSchema(text="  Đẹp quá!  ")
+        )
+        self.assertEqual(result["comment"]["text"], "Đẹp quá!")
+        self.assertEqual(result["comment_count"], 1)
+        await main.create_feed_comment(
+            post_id, "alice", main.FeedCommentSchema(text="Cảm ơn bạn")
+        )
+        listed = await main.list_feed_comments(post_id, "carol", limit=50, cursor="")
+        self.assertEqual(
+            [comment["text"] for comment in listed["comments"]],
+            ["Đẹp quá!", "Cảm ơn bạn"],
+        )
+        self.assertEqual(listed["comment_count"], 2)
+        self.assertIsNone(listed["next_cursor"])
+        event = self.broadcast.await_args.args[0]
+        self.assertEqual(event["type"], "feed_comment_new")
+
+    async def test_comment_delete_permissions(self):
+        post = _feed_post_document("alice")
+        self.posts.documents = [post]
+        post_id = str(post["_id"])
+        created = await main.create_feed_comment(
+            post_id, "bob", main.FeedCommentSchema(text="Bình luận của Bob")
+        )
+        comment_id = created["comment"]["id"]
+        # Người thứ ba không xóa được.
+        with self.assertRaises(HTTPException) as error:
+            await main.delete_feed_comment(post_id, comment_id, "carol")
+        self.assertEqual(error.exception.status_code, 403)
+        # Chủ bài xóa được bình luận trên bài của mình.
+        result = await main.delete_feed_comment(post_id, comment_id, "alice")
+        self.assertEqual(result["comment_count"], 0)
+        self.assertEqual(self.comments.documents, [])
+        # Người viết tự xóa bình luận của mình.
+        created = await main.create_feed_comment(
+            post_id, "bob", main.FeedCommentSchema(text="Lại là Bob")
+        )
+        result = await main.delete_feed_comment(post_id, created["comment"]["id"], "bob")
+        self.assertEqual(result["comment_count"], 0)
+
+    async def test_delete_only_own_post_removes_comments(self):
+        post = _feed_post_document("alice")
+        self.posts.documents = [post]
+        post_id = str(post["_id"])
+        await main.create_feed_comment(
+            post_id, "bob", main.FeedCommentSchema(text="Hay!")
+        )
+        with self.assertRaises(HTTPException) as error:
+            await main.delete_feed_post(post_id, "bob")
+        self.assertEqual(error.exception.status_code, 403)
+        result = await main.delete_feed_post(post_id, "alice")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(self.posts.documents, [])
+        self.assertEqual(self.comments.documents, [])
+        with self.assertRaises(HTTPException) as error:
+            await main.toggle_feed_like(post_id, "bob")
+        self.assertEqual(error.exception.status_code, 404)
+
+    async def test_text_post_has_no_image(self):
+        post = _feed_post_document("alice")
+        self.posts.documents = [post]
+        with self.assertRaises(HTTPException) as error:
+            await main.get_feed_post_image(str(post["_id"]), "bob")
+        self.assertEqual(error.exception.status_code, 404)
 
 
 if __name__ == "__main__":

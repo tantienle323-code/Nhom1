@@ -17,7 +17,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=20261211-gold-v5">
+    <link rel="stylesheet" href="style.css?v=20261214-bang-tin">
 </head>
 <body>
     <!-- Màn hình đăng nhập / đăng ký -->
@@ -84,6 +84,10 @@
             </button>
             <button id="rail-chat-btn" class="app-rail-button active" type="button" aria-label="Cuộc trò chuyện" title="Cuộc trò chuyện">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-6.5A7.5 7.5 0 1 1 20 11.5Z"/><path d="M8 10h8M8 13h5"/></svg>
+            </button>
+            <button id="rail-feed-btn" class="app-rail-button" type="button" aria-label="Bảng tin" title="Bảng tin">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m21 15.5-4.5-4.5L9 18.5"/><path d="M3 8h18" opacity=".45"/></svg>
+                <span id="rail-feed-badge" class="rail-feed-badge hidden" aria-hidden="true"></span>
             </button>
             <button id="rail-gold-dashboard-btn" class="app-rail-button" type="button" aria-label="Bảng giá vàng" title="Bảng giá vàng">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v15a1 1 0 0 0 1 1h15"/><path d="m7 15 4-5 3 3 5-7"/></svg>
@@ -277,6 +281,59 @@
                 <iframe id="gold-dashboard-frame" class="gold-dashboard-frame" title="Bảng giá vàng" allowfullscreen></iframe>
             </div>
         </section>
+
+        <!-- Bảng tin: bài đăng lâu dài kiểu Facebook/TikTok -->
+        <section id="feed-panel" class="feed-panel hidden" aria-label="Bảng tin">
+            <header class="feed-header">
+                <button id="feed-back-btn" class="gold-dashboard-back" type="button">← Quay lại chat</button>
+                <div class="gold-dashboard-heading">
+                    <strong>Bảng tin</strong>
+                    <small>Chia sẻ khoảnh khắc cùng cộng đồng KaratChat</small>
+                </div>
+                <button id="feed-refresh-btn" class="gold-dashboard-action" type="button" title="Tải lại bảng tin">↻ Tải lại</button>
+            </header>
+            <div id="feed-scroll" class="feed-scroll">
+                <div class="feed-column">
+                    <section class="feed-composer" aria-label="Đăng bài mới">
+                        <div class="feed-composer-row">
+                            <img id="feed-composer-avatar" class="feed-avatar" src="https://via.placeholder.com/44" alt="" />
+                            <textarea id="feed-composer-text" class="feed-composer-text" rows="2" maxlength="2000" placeholder="Bạn đang nghĩ gì?" aria-label="Nội dung bài đăng"></textarea>
+                        </div>
+                        <div id="feed-composer-preview-wrap" class="feed-composer-preview-wrap hidden">
+                            <img id="feed-composer-preview" class="feed-composer-preview" alt="Ảnh bài đăng xem trước" />
+                            <button id="feed-composer-remove-photo-btn" class="feed-composer-remove-photo" type="button" aria-label="Xóa ảnh đã chọn" title="Xóa ảnh">×</button>
+                        </div>
+                        <video id="feed-camera-preview" class="feed-camera-preview hidden" autoplay playsinline aria-label="Khung xem trước camera bảng tin"></video>
+                        <p id="feed-composer-status" class="feed-composer-status" aria-live="polite"></p>
+                        <div class="feed-composer-actions">
+                            <button id="feed-add-photo-btn" class="feed-composer-tool" type="button">
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m21 15.5-4.5-4.5L9 18.5"/></svg>
+                                <span>Thêm ảnh</span>
+                            </button>
+                            <button id="feed-take-photo-btn" class="feed-composer-tool" type="button">
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l1.5-2h7L17 7h3v12H4Z"/><circle cx="12" cy="13" r="4"/></svg>
+                                <span>Chụp ảnh</span>
+                            </button>
+                            <button id="feed-capture-btn" class="feed-composer-tool hidden" type="button">Chụp</button>
+                            <button id="feed-camera-cancel-btn" class="feed-composer-tool hidden" type="button">Hủy camera</button>
+                            <input id="feed-file-input" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />
+                            <button id="feed-post-btn" class="feed-post-btn" type="button" disabled>Đăng</button>
+                        </div>
+                    </section>
+                    <button id="feed-new-posts-btn" class="feed-new-posts-btn hidden" type="button">Có bài mới</button>
+                    <div id="feed-list" class="feed-list"></div>
+                    <p id="feed-empty" class="feed-empty hidden">Chưa có bài đăng nào. Hãy là người đầu tiên chia sẻ một khoảnh khắc nhé!</p>
+                    <p id="feed-loading" class="feed-loading hidden" role="status">Đang tải bảng tin…</p>
+                    <div id="feed-sentinel" class="feed-sentinel" aria-hidden="true"></div>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <!-- Phóng to ảnh bài đăng -->
+    <div id="feed-lightbox" class="feed-lightbox hidden" role="dialog" aria-modal="true" aria-label="Ảnh bài đăng">
+        <button id="feed-lightbox-close-btn" class="feed-lightbox-close" type="button" aria-label="Đóng ảnh" title="Đóng">×</button>
+        <img id="feed-lightbox-image" class="feed-lightbox-image" alt="Ảnh bài đăng" />
     </div>
 
     <div id="camera-modal" class="modal-overlay hidden">
@@ -784,7 +841,7 @@
             </div>
         </section>
     </aside>
-    <script src="i18n.js?v=20261214-song-ngu"></script>
-    <script src="app.js?v=20261214-story"></script>
+    <script src="i18n.js?v=20261214-bang-tin"></script>
+    <script src="app.js?v=20261214-bang-tin"></script>
 </body>
 </html>

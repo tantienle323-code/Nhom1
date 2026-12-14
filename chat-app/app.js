@@ -33,6 +33,7 @@ let socket = null;
 let inboxSocket = null;
 let inboxReconnectTimer = null;
 let currentUsername = "";
+let myAvatarUrl = "";
 let currentTargetUser = "";
 let currentRoom = "";
 let accessToken = localStorage.getItem(TOKEN_KEY) || "";
@@ -447,7 +448,11 @@ function setAuthenticated(username, token, isAdmin, newRefreshToken = "") {
         localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
     }
     apiFetch(`/profile/${encodeURIComponent(username)}`)
-        .then((profile) => setAvatarImage(appRailAvatar, profile.avatar_url))
+        .then((profile) => {
+            myAvatarUrl = profile.avatar_url || "";
+            setAvatarImage(appRailAvatar, profile.avatar_url);
+            updateFeedComposerAvatar();
+        })
         .catch((error) => console.error("Không thể tải ảnh đại diện:", error));
     loadYouTubePlaylist(username);
     if (adminLink) adminLink.classList.toggle("hidden", !isAdmin);
@@ -484,6 +489,7 @@ function connectInboxSocket() {
         }
         if (data.type === "call_signal") handleCallSignal(data);
         if (data.type === "story_new" || data.type === "story_deleted") scheduleStoryReload();
+        if (typeof data.type === "string" && data.type.startsWith("feed_")) handleFeedRealtime(data);
     };
     channel.onclose = () => {
         clearInterval(heartbeat);
@@ -510,6 +516,7 @@ function signOut(reload = true) {
     }
     closeCamera();
     resetStoryState();
+    resetFeedState();
     finishVideoCall();
     resetMusicSyncSession(true);
     if (musicYouTubeFrame) {
@@ -6399,6 +6406,7 @@ function stopGoldTicker() {
 
 async function openGoldDashboard() {
     if (!goldDashboard) return;
+    hideFeedPanel();
     goldDashboard.classList.remove("hidden");
     railGoldDashboardButton?.classList.add("active");
     railChatButton?.classList.remove("active");
@@ -6417,13 +6425,16 @@ async function openGoldDashboard() {
 function closeGoldDashboard() {
     goldDashboard?.classList.add("hidden");
     railGoldDashboardButton?.classList.remove("active");
-    railChatButton?.classList.add("active");
+    // Bảng tin đang mở thì rail Bảng tin giữ trạng thái active.
+    if (document.getElementById("feed-panel")?.classList.contains("hidden") !== false) {
+        railChatButton?.classList.add("active");
+    }
 }
 
 if (goldDashboardOpenLink) goldDashboardOpenLink.href = goldDashboardUrl(false);
 goldTicker?.addEventListener("click", openGoldDashboard);
 railGoldDashboardButton?.addEventListener("click", openGoldDashboard);
-railChatButton?.addEventListener("click", closeGoldDashboard);
+railChatButton?.addEventListener("click", () => { closeFeed(); closeGoldDashboard(); });
 goldDashboardBackButton?.addEventListener("click", closeGoldDashboard);
 goldDashboardReloadButton?.addEventListener("click", async () => {
     if (!goldDashboardFrame) return;
@@ -7114,4 +7125,728 @@ function resetStoryState() {
     storyImageUrls.forEach((url) => URL.revokeObjectURL(url));
     storyImageUrls.clear();
     storyBar?.replaceChildren();
+}
+
+// ============================================================
+// BẢNG TIN — bài đăng lâu dài kiểu Facebook/TikTok
+// Riêng với story 24 giờ: bài không hết hạn, có thích/bình luận,
+// phân trang cursor khi cuộn, realtime nhẹ qua inbox (chỉ cập nhật
+// khi đang mở bảng tin, không toast làm phiền).
+// ============================================================
+const feedPanel = document.getElementById("feed-panel");
+const feedScroll = document.getElementById("feed-scroll");
+const feedList = document.getElementById("feed-list");
+const feedEmpty = document.getElementById("feed-empty");
+const feedLoading = document.getElementById("feed-loading");
+const feedSentinel = document.getElementById("feed-sentinel");
+const feedNewPostsButton = document.getElementById("feed-new-posts-btn");
+const railFeedButton = document.getElementById("rail-feed-btn");
+const railFeedBadge = document.getElementById("rail-feed-badge");
+const feedBackButton = document.getElementById("feed-back-btn");
+const feedRefreshButton = document.getElementById("feed-refresh-btn");
+const feedComposerAvatar = document.getElementById("feed-composer-avatar");
+const feedComposerText = document.getElementById("feed-composer-text");
+const feedComposerPreviewWrap = document.getElementById("feed-composer-preview-wrap");
+const feedComposerPreview = document.getElementById("feed-composer-preview");
+const feedComposerRemovePhotoButton = document.getElementById("feed-composer-remove-photo-btn");
+const feedCameraPreview = document.getElementById("feed-camera-preview");
+const feedComposerStatus = document.getElementById("feed-composer-status");
+const feedAddPhotoButton = document.getElementById("feed-add-photo-btn");
+const feedTakePhotoButton = document.getElementById("feed-take-photo-btn");
+const feedCaptureButton = document.getElementById("feed-capture-btn");
+const feedCameraCancelButton = document.getElementById("feed-camera-cancel-btn");
+const feedFileInput = document.getElementById("feed-file-input");
+const feedPostButton = document.getElementById("feed-post-btn");
+const feedLightbox = document.getElementById("feed-lightbox");
+const feedLightboxImage = document.getElementById("feed-lightbox-image");
+const feedLightboxCloseButton = document.getElementById("feed-lightbox-close-btn");
+const FEED_PAGE_SIZE = 10;
+
+let feedLoadedOnce = false;
+let feedNextCursor = null;
+let feedLoadingPage = false;
+let feedPendingNewPosts = 0;
+const feedEntries = new Map(); // post_id -> { post, card, ...tham chiếu DOM }
+const feedImageUrls = new Map();
+let feedComposerBlob = null;
+let feedComposerPreviewUrl = "";
+let feedComposerStream = null;
+let feedPosting = false;
+
+function isFeedOpen() {
+    return Boolean(feedPanel && !feedPanel.classList.contains("hidden"));
+}
+
+function hideFeedPanel() {
+    feedPanel?.classList.add("hidden");
+    railFeedButton?.classList.remove("active");
+    stopFeedCamera();
+}
+
+function closeFeed() {
+    hideFeedPanel();
+}
+
+function openFeed() {
+    if (!feedPanel || !currentUsername) return;
+    // Bảng tin thay khung chat/bảng giá trong cùng một nhà.
+    document.getElementById("gold-dashboard")?.classList.add("hidden");
+    document.getElementById("rail-gold-dashboard-btn")?.classList.remove("active");
+    document.getElementById("rail-chat-btn")?.classList.remove("active");
+    feedPanel.classList.remove("hidden");
+    railFeedButton?.classList.add("active");
+    railFeedBadge?.classList.add("hidden");
+    updateFeedComposerAvatar();
+    updateFeedNewPostsButton();
+    if (!feedLoadedOnce) loadFeed(true);
+}
+
+function updateFeedNewPostsButton() {
+    if (!feedNewPostsButton) return;
+    const show = feedPendingNewPosts > 0 && isFeedOpen();
+    feedNewPostsButton.classList.toggle("hidden", !show);
+    if (show) {
+        feedNewPostsButton.textContent = feedPendingNewPosts === 1
+            ? "Có bài mới"
+            : `Có ${feedPendingNewPosts} bài mới`;
+    }
+}
+
+function updateFeedComposerAvatar() {
+    if (!feedComposerAvatar) return;
+    if (myAvatarUrl) {
+        setAvatarImage(feedComposerAvatar, myAvatarUrl);
+        return;
+    }
+    // Chưa có ảnh đại diện: vẽ chữ cái đầu (không phụ thuộc placeholder ngoài mạng).
+    const initial = (currentUsername || "?").charAt(0).toUpperCase();
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#0284c7"/></linearGradient></defs><rect width="44" height="44" fill="url(#g)"/><text x="22" y="29" font-family="Arial, sans-serif" font-size="18" font-weight="700" fill="#ffffff" text-anchor="middle">${initial}</text></svg>`;
+    feedComposerAvatar.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+function feedAvatarElement(username, avatarUrl, className = "feed-avatar") {
+    if (avatarUrl) {
+        const avatar = document.createElement("img");
+        avatar.className = className;
+        avatar.alt = "";
+        setAvatarImage(avatar, avatarUrl);
+        return avatar;
+    }
+    const initial = document.createElement("span");
+    initial.className = `${className} feed-avatar-initial`;
+    initial.textContent = (username || "?").charAt(0).toUpperCase();
+    return initial;
+}
+
+async function feedImageObjectUrl(post) {
+    if (feedImageUrls.has(post.id)) return feedImageUrls.get(post.id);
+    const response = await fetch(`${API_URL}/feed/${encodeURIComponent(post.id)}/image`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!response.ok) throw new Error("Không thể tải ảnh bài đăng.");
+    const url = URL.createObjectURL(await response.blob());
+    feedImageUrls.set(post.id, url);
+    return url;
+}
+
+function updateFeedCounts(entry) {
+    const { post } = entry;
+    if (entry.likeCountEl) {
+        entry.likeCountEl.textContent = post.like_count > 0 ? `♥ ${post.like_count} lượt thích` : "";
+    }
+    if (entry.commentCountEl) {
+        entry.commentCountEl.textContent = post.comment_count > 0 ? `${post.comment_count} bình luận` : "";
+    }
+    entry.countsRow?.classList.toggle(
+        "hidden",
+        !(post.like_count > 0 || post.comment_count > 0),
+    );
+    if (entry.likeButton) {
+        entry.likeButton.classList.toggle("liked", Boolean(post.liked_by_me));
+        entry.likeButton.setAttribute("aria-pressed", post.liked_by_me ? "true" : "false");
+    }
+}
+
+function renderFeedPost(post, { prepend = false } = {}) {
+    if (!feedList || feedEntries.has(post.id)) return feedEntries.get(post.id) || null;
+    const card = document.createElement("article");
+    card.className = "feed-post";
+    card.dataset.feedPostId = post.id;
+
+    const header = document.createElement("header");
+    header.className = "feed-post-header";
+    const identity = document.createElement("div");
+    identity.className = "feed-post-identity";
+    const name = document.createElement("strong");
+    name.textContent = post.display_name || post.username;
+    name.setAttribute("data-no-i18n", "");
+    const time = document.createElement("small");
+    time.textContent = storyTimeAgo(post.created_at);
+    identity.append(name, time);
+    header.append(feedAvatarElement(post.username, post.avatar_url), identity);
+
+    const entry = {
+        post,
+        card,
+        commentsLoaded: false,
+        commentsCursor: null,
+        commentsLoading: false,
+    };
+
+    if (post.is_mine) {
+        const menuWrap = document.createElement("div");
+        menuWrap.className = "feed-post-menu-wrap";
+        const menuButton = document.createElement("button");
+        menuButton.type = "button";
+        menuButton.className = "feed-post-menu-btn";
+        menuButton.textContent = "⋯";
+        menuButton.title = "Tùy chọn bài đăng";
+        menuButton.setAttribute("aria-label", "Tùy chọn bài đăng");
+        const menu = document.createElement("div");
+        menu.className = "feed-post-menu hidden";
+        const deleteButton = document.createElement("button");
+        deleteButton.type = "button";
+        deleteButton.className = "feed-post-delete-btn";
+        deleteButton.textContent = "Xóa bài";
+        deleteButton.addEventListener("click", () => deleteFeedPost(entry));
+        menu.append(deleteButton);
+        menuButton.addEventListener("click", (event) => {
+            event.stopPropagation();
+            document.querySelectorAll(".feed-post-menu").forEach((item) => {
+                if (item !== menu) item.classList.add("hidden");
+            });
+            menu.classList.toggle("hidden");
+        });
+        menuWrap.append(menuButton, menu);
+        header.append(menuWrap);
+    }
+    card.append(header);
+
+    if (post.caption) {
+        const caption = document.createElement("p");
+        caption.className = "feed-post-caption";
+        caption.textContent = post.caption;
+        caption.setAttribute("data-no-i18n", "");
+        card.append(caption);
+    }
+
+    if (post.has_image) {
+        const imageButton = document.createElement("button");
+        imageButton.type = "button";
+        imageButton.className = "feed-post-image-btn";
+        imageButton.setAttribute("aria-label", "Phóng to ảnh bài đăng");
+        const image = document.createElement("img");
+        image.className = "feed-post-image";
+        image.alt = "Ảnh bài đăng";
+        image.loading = "lazy";
+        imageButton.append(image);
+        imageButton.addEventListener("click", async () => {
+            try {
+                openFeedLightbox(await feedImageObjectUrl(post));
+            } catch (error) {
+                showToast(error.message || "Không thể tải ảnh bài đăng.", "error");
+            }
+        });
+        card.append(imageButton);
+        feedImageObjectUrl(post)
+            .then((url) => { image.src = url; })
+            .catch((error) => console.error("Không thể tải ảnh bài đăng:", error));
+    }
+
+    const countsRow = document.createElement("div");
+    countsRow.className = "feed-post-counts";
+    const likeCountEl = document.createElement("span");
+    likeCountEl.className = "feed-like-count";
+    const commentCountEl = document.createElement("button");
+    commentCountEl.type = "button";
+    commentCountEl.className = "feed-comment-count";
+    commentCountEl.addEventListener("click", () => toggleFeedComments(entry, true));
+    countsRow.append(likeCountEl, commentCountEl);
+    card.append(countsRow);
+
+    const actions = document.createElement("div");
+    actions.className = "feed-post-actions";
+    const likeButton = document.createElement("button");
+    likeButton.type = "button";
+    likeButton.className = "feed-action-btn feed-like-btn";
+    likeButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5S3.5 15.4 3.5 9.6A4.6 4.6 0 0 1 12 6.7a4.6 4.6 0 0 1 8.5 2.9c0 5.8-8.5 10.9-8.5 10.9Z"/></svg><span>Thích</span>';
+    likeButton.addEventListener("click", () => toggleFeedLike(entry));
+    const commentButton = document.createElement("button");
+    commentButton.type = "button";
+    commentButton.className = "feed-action-btn feed-comment-btn";
+    commentButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-6.5A7.5 7.5 0 1 1 20 11.5Z"/></svg><span>Bình luận</span>';
+    commentButton.addEventListener("click", () => toggleFeedComments(entry));
+    actions.append(likeButton, commentButton);
+    card.append(actions);
+
+    // Bình luận inline: danh sách + ô nhập, chỉ tải khi mở lần đầu.
+    const commentsSection = document.createElement("section");
+    commentsSection.className = "feed-comments hidden";
+    commentsSection.setAttribute("aria-label", "Bình luận");
+    const commentList = document.createElement("div");
+    commentList.className = "feed-comment-list";
+    const loadMoreCommentsButton = document.createElement("button");
+    loadMoreCommentsButton.type = "button";
+    loadMoreCommentsButton.className = "feed-load-more-comments hidden";
+    loadMoreCommentsButton.textContent = "Xem thêm bình luận";
+    loadMoreCommentsButton.addEventListener("click", () => loadFeedComments(entry));
+    const commentForm = document.createElement("form");
+    commentForm.className = "feed-comment-form";
+    const commentInput = document.createElement("input");
+    commentInput.type = "text";
+    commentInput.maxLength = 500;
+    commentInput.placeholder = "Viết bình luận...";
+    commentInput.setAttribute("aria-label", "Viết bình luận");
+    const commentSubmit = document.createElement("button");
+    commentSubmit.type = "submit";
+    commentSubmit.className = "feed-comment-submit";
+    commentSubmit.textContent = "Gửi";
+    commentForm.append(
+        feedAvatarElement(currentUsername, myAvatarUrl, "feed-avatar feed-avatar-small"),
+        commentInput,
+        commentSubmit,
+    );
+    commentForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        submitFeedComment(entry);
+    });
+    commentsSection.append(commentList, loadMoreCommentsButton, commentForm);
+    card.append(commentsSection);
+
+    Object.assign(entry, {
+        countsRow,
+        likeCountEl,
+        commentCountEl,
+        likeButton,
+        commentsSection,
+        commentList,
+        loadMoreCommentsButton,
+        commentInput,
+        commentSubmit,
+    });
+    feedEntries.set(post.id, entry);
+    updateFeedCounts(entry);
+    if (prepend) feedList.prepend(card);
+    else feedList.append(card);
+    feedEmpty?.classList.add("hidden");
+    return entry;
+}
+
+function removeFeedPost(postId) {
+    const entry = feedEntries.get(postId);
+    if (!entry) return;
+    entry.card.remove();
+    feedEntries.delete(postId);
+    const cachedUrl = feedImageUrls.get(postId);
+    if (cachedUrl) {
+        URL.revokeObjectURL(cachedUrl);
+        feedImageUrls.delete(postId);
+    }
+    if (!feedEntries.size && feedLoadedOnce) feedEmpty?.classList.remove("hidden");
+}
+
+async function loadFeed(reset = false) {
+    if (!feedList || feedLoadingPage || !currentUsername) return;
+    if (!reset && feedLoadedOnce && !feedNextCursor) return;
+    feedLoadingPage = true;
+    feedLoading?.classList.remove("hidden");
+    try {
+        const cursor = reset ? "" : (feedNextCursor || "");
+        const params = new URLSearchParams({ limit: String(FEED_PAGE_SIZE) });
+        if (cursor) params.set("cursor", cursor);
+        const data = await apiFetch(`/feed?${params.toString()}`);
+        if (reset) {
+            feedEntries.forEach((entry) => entry.card.remove());
+            feedEntries.clear();
+            feedPendingNewPosts = 0;
+            updateFeedNewPostsButton();
+        }
+        (Array.isArray(data.posts) ? data.posts : []).forEach((post) => renderFeedPost(post));
+        feedNextCursor = data.next_cursor || null;
+        feedLoadedOnce = true;
+        feedEmpty?.classList.toggle("hidden", feedEntries.size > 0);
+    } catch (error) {
+        console.error("Không thể tải bảng tin:", error);
+        if (isFeedOpen()) showToast(error.message || "Không thể tải bảng tin.", "error");
+    } finally {
+        feedLoadingPage = false;
+        feedLoading?.classList.add("hidden");
+    }
+}
+
+async function toggleFeedLike(entry) {
+    if (entry.likeButton.disabled) return;
+    entry.likeButton.disabled = true;
+    try {
+        const data = await apiFetch(`/feed/${encodeURIComponent(entry.post.id)}/like`, {
+            method: "POST",
+        });
+        entry.post.liked_by_me = Boolean(data.liked);
+        entry.post.like_count = data.like_count;
+        updateFeedCounts(entry);
+    } catch (error) {
+        showToast(error.message || "Không thể cập nhật lượt thích.", "error");
+    } finally {
+        entry.likeButton.disabled = false;
+    }
+}
+
+function renderFeedComment(entry, comment) {
+    if (entry.commentList.querySelector(`[data-feed-comment-id="${comment.id}"]`)) return;
+    const item = document.createElement("div");
+    item.className = "feed-comment";
+    item.dataset.feedCommentId = comment.id;
+    const bubble = document.createElement("div");
+    bubble.className = "feed-comment-bubble";
+    const name = document.createElement("strong");
+    name.textContent = comment.display_name || comment.username;
+    name.setAttribute("data-no-i18n", "");
+    const text = document.createElement("p");
+    text.textContent = comment.text;
+    text.setAttribute("data-no-i18n", "");
+    const time = document.createElement("small");
+    time.textContent = storyTimeAgo(comment.created_at);
+    bubble.append(name, text, time);
+    item.append(
+        feedAvatarElement(comment.username, comment.avatar_url, "feed-avatar feed-avatar-small"),
+        bubble,
+    );
+    if (comment.is_mine || entry.post.is_mine) {
+        const deleteButton = document.createElement("button");
+        deleteButton.type = "button";
+        deleteButton.className = "feed-comment-delete-btn";
+        deleteButton.textContent = "×";
+        deleteButton.title = "Xóa bình luận";
+        deleteButton.setAttribute("aria-label", "Xóa bình luận");
+        deleteButton.addEventListener("click", () => deleteFeedComment(entry, comment.id));
+        item.append(deleteButton);
+    }
+    entry.commentList.append(item);
+}
+
+async function loadFeedComments(entry) {
+    if (entry.commentsLoading) return;
+    entry.commentsLoading = true;
+    try {
+        const params = new URLSearchParams({ limit: "50" });
+        if (entry.commentsCursor) params.set("cursor", entry.commentsCursor);
+        const data = await apiFetch(
+            `/feed/${encodeURIComponent(entry.post.id)}/comments?${params.toString()}`,
+        );
+        (Array.isArray(data.comments) ? data.comments : []).forEach((comment) =>
+            renderFeedComment(entry, comment));
+        entry.commentsCursor = data.next_cursor || null;
+        entry.commentsLoaded = true;
+        entry.loadMoreCommentsButton?.classList.toggle("hidden", !entry.commentsCursor);
+        if (typeof data.comment_count === "number") {
+            entry.post.comment_count = data.comment_count;
+            updateFeedCounts(entry);
+        }
+    } catch (error) {
+        showToast(error.message || "Không thể tải bình luận.", "error");
+    } finally {
+        entry.commentsLoading = false;
+    }
+}
+
+function toggleFeedComments(entry, forceOpen = false) {
+    const willOpen = forceOpen || entry.commentsSection.classList.contains("hidden");
+    entry.commentsSection.classList.toggle("hidden", !willOpen);
+    if (willOpen) {
+        if (!entry.commentsLoaded) loadFeedComments(entry);
+        entry.commentInput?.focus();
+    }
+}
+
+async function submitFeedComment(entry) {
+    const text = (entry.commentInput?.value || "").trim();
+    if (!text || entry.commentSubmit.disabled) return;
+    entry.commentSubmit.disabled = true;
+    try {
+        const data = await apiFetch(`/feed/${encodeURIComponent(entry.post.id)}/comments`, {
+            method: "POST",
+            body: JSON.stringify({ text }),
+        });
+        entry.commentInput.value = "";
+        renderFeedComment(entry, data.comment);
+        entry.commentsLoaded = true;
+        if (typeof data.comment_count === "number") {
+            entry.post.comment_count = data.comment_count;
+            updateFeedCounts(entry);
+        }
+    } catch (error) {
+        showToast(error.message || "Không thể gửi bình luận.", "error");
+    } finally {
+        entry.commentSubmit.disabled = false;
+        entry.commentInput?.focus();
+    }
+}
+
+async function deleteFeedComment(entry, commentId) {
+    if (!window.confirm("Xóa bình luận này?")) return;
+    try {
+        const data = await apiFetch(
+            `/feed/${encodeURIComponent(entry.post.id)}/comments/${encodeURIComponent(commentId)}`,
+            { method: "DELETE" },
+        );
+        entry.commentList
+            .querySelector(`[data-feed-comment-id="${commentId}"]`)
+            ?.remove();
+        if (typeof data.comment_count === "number") {
+            entry.post.comment_count = data.comment_count;
+            updateFeedCounts(entry);
+        }
+        showToast("Đã xóa bình luận.");
+    } catch (error) {
+        showToast(error.message || "Không thể xóa bình luận.", "error");
+    }
+}
+
+async function deleteFeedPost(entry) {
+    if (!window.confirm("Xóa bài đăng này? Mọi người sẽ không xem được nữa.")) return;
+    try {
+        await apiFetch(`/feed/${encodeURIComponent(entry.post.id)}`, { method: "DELETE" });
+        removeFeedPost(entry.post.id);
+        showToast("Đã xóa bài đăng.");
+    } catch (error) {
+        showToast(error.message || "Không thể xóa bài đăng.", "error");
+    }
+}
+
+// ---------- Soạn bài ----------
+function setFeedComposerStatus(message) {
+    if (feedComposerStatus) feedComposerStatus.textContent = message || "";
+}
+
+function updateFeedPostButtonState() {
+    if (!feedPostButton) return;
+    const hasText = Boolean((feedComposerText?.value || "").trim());
+    feedPostButton.disabled = feedPosting || !(hasText || feedComposerBlob);
+}
+
+function stopFeedCamera() {
+    feedComposerStream?.getTracks().forEach((track) => track.stop());
+    feedComposerStream = null;
+    if (feedCameraPreview) {
+        feedCameraPreview.srcObject = null;
+        feedCameraPreview.classList.add("hidden");
+    }
+    feedCaptureButton?.classList.add("hidden");
+    feedCameraCancelButton?.classList.add("hidden");
+    feedTakePhotoButton?.classList.remove("hidden");
+}
+
+function showFeedPhotoPreview(blob) {
+    feedComposerBlob = blob;
+    if (feedComposerPreviewUrl) URL.revokeObjectURL(feedComposerPreviewUrl);
+    feedComposerPreviewUrl = URL.createObjectURL(blob);
+    stopFeedCamera();
+    if (feedComposerPreview) feedComposerPreview.src = feedComposerPreviewUrl;
+    feedComposerPreviewWrap?.classList.remove("hidden");
+    setFeedComposerStatus("");
+    updateFeedPostButtonState();
+}
+
+function clearFeedPhoto() {
+    feedComposerBlob = null;
+    if (feedComposerPreviewUrl) URL.revokeObjectURL(feedComposerPreviewUrl);
+    feedComposerPreviewUrl = "";
+    if (feedComposerPreview) feedComposerPreview.removeAttribute("src");
+    feedComposerPreviewWrap?.classList.add("hidden");
+    if (feedFileInput) feedFileInput.value = "";
+    updateFeedPostButtonState();
+}
+
+async function startFeedCamera() {
+    if (!navigator.mediaDevices?.getUserMedia) {
+        showToast("Trình duyệt không hỗ trợ camera hoặc trang chưa được mở qua HTTPS.", "error");
+        return;
+    }
+    try {
+        feedComposerStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: "environment" },
+            audio: false,
+        });
+        feedCameraPreview.srcObject = feedComposerStream;
+        await feedCameraPreview.play();
+        feedCameraPreview.classList.remove("hidden");
+        feedCaptureButton?.classList.remove("hidden");
+        feedCameraCancelButton?.classList.remove("hidden");
+        feedTakePhotoButton?.classList.add("hidden");
+        setFeedComposerStatus("");
+    } catch (error) {
+        stopFeedCamera();
+        showToast("Không thể mở camera. Hãy kiểm tra quyền truy cập camera và thử lại.", "error");
+    }
+}
+
+feedComposerText?.addEventListener("input", updateFeedPostButtonState);
+feedAddPhotoButton?.addEventListener("click", () => feedFileInput?.click());
+feedFileInput?.addEventListener("change", async () => {
+    const file = feedFileInput.files?.[0];
+    if (!file) return;
+    setFeedComposerStatus("Đang xử lý ảnh...");
+    try {
+        const bitmap = await createImageBitmap(file);
+        // Dùng chung bộ nén ảnh của story: cạnh dài ~1280, JPEG < 1,5 MB.
+        const blob = await compressStoryImage(bitmap, bitmap.width, bitmap.height);
+        bitmap.close?.();
+        showFeedPhotoPreview(blob);
+    } catch (error) {
+        setFeedComposerStatus("");
+        showToast(error.message || "Không thể đọc ảnh đã chọn.", "error");
+    }
+});
+feedTakePhotoButton?.addEventListener("click", startFeedCamera);
+feedCameraCancelButton?.addEventListener("click", stopFeedCamera);
+feedCaptureButton?.addEventListener("click", async () => {
+    if (!feedCameraPreview?.videoWidth) {
+        showToast("Camera chưa sẵn sàng. Vui lòng thử lại.", "error");
+        return;
+    }
+    try {
+        const blob = await compressStoryImage(
+            feedCameraPreview,
+            feedCameraPreview.videoWidth,
+            feedCameraPreview.videoHeight,
+        );
+        showFeedPhotoPreview(blob);
+    } catch (error) {
+        showToast(error.message || "Không thể chụp ảnh. Vui lòng thử lại.", "error");
+    }
+});
+feedComposerRemovePhotoButton?.addEventListener("click", clearFeedPhoto);
+feedPostButton?.addEventListener("click", async () => {
+    const caption = (feedComposerText?.value || "").trim();
+    if (feedPosting || (!caption && !feedComposerBlob)) return;
+    feedPosting = true;
+    updateFeedPostButtonState();
+    setFeedComposerStatus("Đang đăng bài...");
+    try {
+        const formData = new FormData();
+        formData.append("caption", caption);
+        if (feedComposerBlob) {
+            formData.append(
+                "file",
+                new File([feedComposerBlob], `feed-${Date.now()}.jpg`, { type: "image/jpeg" }),
+            );
+        }
+        const data = await apiFetch("/feed", { method: "POST", body: formData });
+        if (feedComposerText) feedComposerText.value = "";
+        clearFeedPhoto();
+        setFeedComposerStatus("");
+        feedLoadedOnce = true;
+        renderFeedPost(data.post, { prepend: true });
+        feedScroll?.scrollTo({ top: 0, behavior: "smooth" });
+        showToast("Đã đăng bài lên bảng tin.");
+    } catch (error) {
+        setFeedComposerStatus("");
+        showToast(error.message || "Không thể đăng bài.", "error");
+    } finally {
+        feedPosting = false;
+        updateFeedPostButtonState();
+    }
+});
+
+// ---------- Điều hướng + phân trang + phóng to ảnh ----------
+railFeedButton?.addEventListener("click", openFeed);
+feedBackButton?.addEventListener("click", () => {
+    closeFeed();
+    closeGoldDashboard();
+});
+feedRefreshButton?.addEventListener("click", () => loadFeed(true));
+feedNewPostsButton?.addEventListener("click", async () => {
+    await loadFeed(true);
+    feedScroll?.scrollTo({ top: 0, behavior: "smooth" });
+});
+if (feedSentinel && feedScroll && "IntersectionObserver" in window) {
+    new IntersectionObserver(
+        (entries) => {
+            if (entries.some((item) => item.isIntersecting) && isFeedOpen()) loadFeed(false);
+        },
+        { root: feedScroll, rootMargin: "600px 0px" },
+    ).observe(feedSentinel);
+}
+document.addEventListener("click", (event) => {
+    if (!event.target.closest?.(".feed-post-menu-wrap")) {
+        document.querySelectorAll(".feed-post-menu").forEach((menu) =>
+            menu.classList.add("hidden"));
+    }
+});
+
+function openFeedLightbox(url) {
+    if (!feedLightbox || !feedLightboxImage) return;
+    feedLightboxImage.src = url;
+    feedLightbox.classList.remove("hidden");
+}
+
+function closeFeedLightbox() {
+    feedLightbox?.classList.add("hidden");
+    feedLightboxImage?.removeAttribute("src");
+}
+
+feedLightboxCloseButton?.addEventListener("click", closeFeedLightbox);
+feedLightbox?.addEventListener("click", (event) => {
+    if (event.target === feedLightbox) closeFeedLightbox();
+});
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && feedLightbox && !feedLightbox.classList.contains("hidden")) {
+        closeFeedLightbox();
+    }
+});
+
+// ---------- Realtime qua inbox ----------
+function handleFeedRealtime(data) {
+    if (data.type === "feed_post_new") {
+        if (feedEntries.has(data.post_id)) return;
+        feedPendingNewPosts += 1;
+        if (isFeedOpen()) updateFeedNewPostsButton();
+        else railFeedBadge?.classList.remove("hidden");
+        return;
+    }
+    const entry = feedEntries.get(data.post_id);
+    if (data.type === "feed_post_deleted") {
+        removeFeedPost(data.post_id);
+        return;
+    }
+    if (!entry) return; // Bài chưa tải trong bảng tin: không cần làm gì.
+    if (data.type === "feed_post_liked" && typeof data.like_count === "number") {
+        entry.post.like_count = data.like_count;
+        updateFeedCounts(entry);
+    } else if (data.type === "feed_comment_new") {
+        if (typeof data.comment_count === "number") {
+            entry.post.comment_count = data.comment_count;
+            updateFeedCounts(entry);
+        }
+        // Chỉ chèn khi phần bình luận đã tải; chưa tải thì số đếm là đủ.
+        if (entry.commentsLoaded && data.comment) renderFeedComment(entry, data.comment);
+    } else if (data.type === "feed_comment_deleted") {
+        entry.commentList
+            .querySelector(`[data-feed-comment-id="${data.comment_id}"]`)
+            ?.remove();
+        if (typeof data.comment_count === "number") {
+            entry.post.comment_count = data.comment_count;
+            updateFeedCounts(entry);
+        }
+    }
+}
+
+function resetFeedState() {
+    closeFeed();
+    closeFeedLightbox();
+    clearFeedPhoto();
+    if (feedComposerText) feedComposerText.value = "";
+    setFeedComposerStatus("");
+    feedEntries.forEach((entry) => entry.card.remove());
+    feedEntries.clear();
+    feedImageUrls.forEach((url) => URL.revokeObjectURL(url));
+    feedImageUrls.clear();
+    feedLoadedOnce = false;
+    feedNextCursor = null;
+    feedPendingNewPosts = 0;
+    feedPosting = false;
+    railFeedBadge?.classList.add("hidden");
+    updateFeedNewPostsButton();
+    updateFeedPostButtonState();
+    myAvatarUrl = "";
 }

@@ -105,6 +105,21 @@ STORY_TTL_SECONDS = 24 * 60 * 60
 MAX_STORY_IMAGE_BYTES = 1536 * 1024  # 1.5 MB sau khi client đã nén
 MAX_ACTIVE_STORIES_PER_USER = 20
 MAX_STORY_CAPTION_LENGTH = 200
+# Bảng tin (bài đăng lâu dài, khác story 24 giờ): ảnh cũng lưu binary
+# trong MongoDB vì cùng lý do đĩa container không bền. Bình luận tách
+# collection riêng để bài đông bình luận không phình một document;
+# lượt thích là mảng username trong bài (toggle nguyên tử $addToSet/$pull).
+feed_post_collection = database["feed_posts"]
+feed_comment_collection = database["feed_comments"]
+MAX_FEED_IMAGE_BYTES = 1536 * 1024  # 1.5 MB sau khi client đã nén
+MAX_FEED_CAPTION_LENGTH = 2000
+MAX_FEED_COMMENT_LENGTH = 500
+MAX_FEED_POSTS_PER_DAY = 30  # cửa sổ trượt 24 giờ, chống spam
+MAX_FEED_COMMENTS_PER_HOUR = 60
+FEED_PAGE_SIZE_DEFAULT = 10
+FEED_PAGE_SIZE_MAX = 30
+FEED_COMMENTS_PAGE_SIZE_DEFAULT = 50
+FEED_COMMENTS_PAGE_SIZE_MAX = 100
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "chat-app"
 UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -142,6 +157,12 @@ async def lifespan(_: FastAPI):
         # chốt chính vì TTL dọn theo chu kỳ ~60 giây).
         await story_collection.create_index("expires_at", expireAfterSeconds=0)
         await story_collection.create_index([("username", 1), ("created_at", -1)])
+        # Bảng tin: phân trang cursor theo _id giảm dần (ObjectId tăng
+        # theo thời gian) + đếm bài/ngày theo người đăng.
+        await feed_post_collection.create_index([("created_at", -1)])
+        await feed_post_collection.create_index([("username", 1), ("created_at", -1)])
+        await feed_comment_collection.create_index([("post_id", 1), ("created_at", 1)])
+        await feed_comment_collection.create_index([("username", 1), ("created_at", -1)])
         if ADMIN_USERNAME:
             admin = await user_collection.find_one({"username": ADMIN_USERNAME})
             if not admin:
@@ -367,6 +388,18 @@ class UpdateProfileSchema(BaseModel):
     @classmethod
     def validate_phone(cls, value: str) -> str:
         return normalize_phone_number(value) if value.strip() else ""
+
+
+class FeedCommentSchema(BaseModel):
+    text: str = Field(min_length=1, max_length=MAX_FEED_COMMENT_LENGTH)
+
+    @field_validator("text")
+    @classmethod
+    def validate_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Bình luận không được để trống.")
+        return value
 
 
 class FriendRequestSchema(BaseModel):
@@ -4758,6 +4791,389 @@ async def delete_story(
         exclude_username=username,
     )
     return {"status": "ok"}
+
+
+# ============================================================
+# BẢNG TIN — bài đăng lâu dài kiểu Facebook/TikTok
+# Khác story: không hết hạn, có thích/bình luận. Ảnh binary trong
+# MongoDB, client nén trước (cạnh dài ~1280, JPEG) như story.
+# Phân trang cursor theo _id (mới nhất trước); realtime qua inbox
+# với sự kiện nhẹ — client chỉ áp dụng khi đang mở bảng tin.
+# ============================================================
+
+
+async def _feed_profiles(usernames) -> dict:
+    """Hồ sơ hiển thị (tên + avatar) cho một loạt username, một truy vấn."""
+    names = [name for name in dict.fromkeys(usernames) if name]
+    if not names:
+        return {}
+    try:
+        users = await user_collection.find(
+            {"username": {"$in": names}},
+            {"username": 1, "avatar_url": 1, "display_name": 1, "_id": 0},
+        ).to_list(length=len(names))
+    except PyMongoError:
+        return {}
+    return {user["username"]: user for user in users}
+
+
+def present_feed_post(post: dict, username: str, profile: dict | None = None) -> dict:
+    profile = profile or {}
+    created_at = _as_utc(post.get("created_at"))
+    likes = [name for name in post.get("likes", []) if isinstance(name, str)]
+    has_image = bool(post.get("content_type"))
+    return {
+        "id": str(post.get("_id")),
+        "username": post.get("username", ""),
+        "display_name": profile.get("display_name") or post.get("username", ""),
+        "avatar_url": profile.get("avatar_url", ""),
+        "caption": post.get("caption", ""),
+        "has_image": has_image,
+        "image_url": f"/api/feed/{post.get('_id')}/image" if has_image else None,
+        "content_type": post.get("content_type", ""),
+        "created_at": created_at.isoformat() if created_at else "",
+        "is_mine": post.get("username") == username,
+        "like_count": len(likes),
+        "liked_by_me": username in likes,
+        "comment_count": int(post.get("comment_count") or 0),
+    }
+
+
+def present_feed_comment(comment: dict, username: str, profile: dict | None = None) -> dict:
+    profile = profile or {}
+    created_at = _as_utc(comment.get("created_at"))
+    return {
+        "id": str(comment.get("_id")),
+        "post_id": str(comment.get("post_id")),
+        "username": comment.get("username", ""),
+        "display_name": profile.get("display_name") or comment.get("username", ""),
+        "avatar_url": profile.get("avatar_url", ""),
+        "text": comment.get("text", ""),
+        "created_at": created_at.isoformat() if created_at else "",
+        "is_mine": comment.get("username") == username,
+    }
+
+
+async def _get_feed_post(post_id: str, *, include_image: bool = False) -> dict:
+    if not ObjectId.is_valid(post_id):
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.")
+    projection = None if include_image else {"image": 0}
+    try:
+        post = await feed_post_collection.find_one({"_id": ObjectId(post_id)}, projection)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải bài đăng.") from exc
+    if not post:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.")
+    return post
+
+
+@app.post("/api/feed", status_code=201)
+async def create_feed_post(
+    username: Annotated[str, Depends(get_current_username)],
+    caption: Annotated[str, Form(max_length=MAX_FEED_CAPTION_LENGTH)] = "",
+    file: Annotated[UploadFile | None, File()] = None,
+):
+    caption = caption.strip()
+    image_data = None
+    content_type = ""
+    if file is not None and getattr(file, "filename", ""):
+        content_type = (getattr(file, "content_type", "") or "").split(";")[0].strip().lower()
+        signature_matches = STORY_IMAGE_SIGNATURES.get(content_type)
+        if not signature_matches:
+            await file.close()
+            raise HTTPException(status_code=400, detail="Bảng tin chỉ nhận ảnh JPEG, PNG hoặc WebP.")
+        chunks = []
+        total_size = 0
+        try:
+            while chunk := await file.read(64 * 1024):
+                total_size += len(chunk)
+                if total_size > MAX_FEED_IMAGE_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Ảnh vượt quá giới hạn 1,5 MB. Hãy chọn ảnh nhỏ hơn.",
+                    )
+                chunks.append(chunk)
+        finally:
+            await file.close()
+        image_data = b"".join(chunks)
+        if not image_data or not signature_matches(image_data[:16]):
+            raise HTTPException(status_code=400, detail="Nội dung tệp không phải ảnh hợp lệ.")
+    elif file is not None:
+        await file.close()
+    if not caption and image_data is None:
+        raise HTTPException(status_code=400, detail="Hãy viết gì đó hoặc thêm một ảnh để đăng bài.")
+
+    now = _story_now()
+    try:
+        recent_count = await feed_post_collection.count_documents(
+            {"username": username, "created_at": {"$gte": now - timedelta(hours=24)}}
+        )
+        if recent_count >= MAX_FEED_POSTS_PER_DAY:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Bạn đã đăng {MAX_FEED_POSTS_PER_DAY} bài trong 24 giờ. Hãy thử lại sau.",
+            )
+        document = {
+            "username": username,
+            "caption": caption,
+            "image": image_data,
+            "content_type": content_type,
+            "created_at": now,
+            "likes": [],
+            "comment_count": 0,
+        }
+        result = await feed_post_collection.insert_one(document)
+        document["_id"] = result.inserted_id
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể đăng bài.") from exc
+
+    profiles = await _feed_profiles([username])
+    await manager.broadcast_to_inboxes(
+        {
+            "type": "feed_post_new",
+            "username": username,
+            "post_id": str(document["_id"]),
+        },
+        exclude_username=username,
+    )
+    return {"status": "ok", "post": present_feed_post(document, username, profiles.get(username))}
+
+
+@app.get("/api/feed")
+async def list_feed(
+    username: Annotated[str, Depends(get_current_username)],
+    limit: Annotated[int, Query(ge=1, le=FEED_PAGE_SIZE_MAX)] = FEED_PAGE_SIZE_DEFAULT,
+    cursor: str = "",
+):
+    query: dict = {}
+    if cursor:
+        if not ObjectId.is_valid(cursor):
+            raise HTTPException(status_code=400, detail="Con trỏ phân trang không hợp lệ.")
+        query["_id"] = {"$lt": ObjectId(cursor)}
+    try:
+        # Lấy dư một bài để biết còn trang sau hay không.
+        posts = await feed_post_collection.find(query, {"image": 0}).sort(
+            "_id", -1
+        ).to_list(length=limit + 1)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải bảng tin.") from exc
+    has_more = len(posts) > limit
+    posts = posts[:limit]
+    profiles = await _feed_profiles([post.get("username", "") for post in posts])
+    return {
+        "posts": [
+            present_feed_post(post, username, profiles.get(post.get("username", "")))
+            for post in posts
+        ],
+        "next_cursor": str(posts[-1]["_id"]) if has_more and posts else None,
+    }
+
+
+@app.get("/api/feed/{post_id}/image")
+async def get_feed_post_image(
+    post_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    post = await _get_feed_post(post_id, include_image=True)
+    image_data = post.get("image")
+    if not image_data:
+        raise HTTPException(status_code=404, detail="Bài đăng này không có ảnh.")
+    return Response(
+        content=bytes(image_data),
+        media_type=post.get("content_type", "image/jpeg"),
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.delete("/api/feed/{post_id}")
+async def delete_feed_post(
+    post_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    post = await _get_feed_post(post_id)
+    if post.get("username") != username:
+        raise HTTPException(status_code=403, detail="Bạn chỉ có thể xóa bài của mình.")
+    try:
+        await feed_post_collection.delete_one({"_id": post["_id"]})
+        await feed_comment_collection.delete_many({"post_id": post["_id"]})
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể xóa bài đăng.") from exc
+    await manager.broadcast_to_inboxes(
+        {"type": "feed_post_deleted", "username": username, "post_id": post_id},
+        exclude_username=username,
+    )
+    return {"status": "ok"}
+
+
+@app.post("/api/feed/{post_id}/like")
+async def toggle_feed_like(
+    post_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    post = await _get_feed_post(post_id)
+    try:
+        # Thử thêm thích nguyên tử: chỉ khớp khi chưa thích; không khớp
+        # (đã thích rồi) thì gỡ thích. Tránh đọc-rồi-ghi đua nhau.
+        added = await feed_post_collection.update_one(
+            {"_id": post["_id"], "likes": {"$ne": username}},
+            {"$addToSet": {"likes": username}},
+        )
+        liked = bool(getattr(added, "modified_count", 0))
+        if not liked:
+            await feed_post_collection.update_one(
+                {"_id": post["_id"]},
+                {"$pull": {"likes": username}},
+            )
+        refreshed = await feed_post_collection.find_one(
+            {"_id": post["_id"]}, {"likes": 1}
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể cập nhật lượt thích.") from exc
+    like_count = len((refreshed or {}).get("likes", []))
+    await manager.broadcast_to_inboxes(
+        {
+            "type": "feed_post_liked",
+            "username": username,
+            "post_id": post_id,
+            "like_count": like_count,
+            "liked": liked,
+        },
+        exclude_username=username,
+    )
+    return {"status": "ok", "liked": liked, "like_count": like_count}
+
+
+@app.get("/api/feed/{post_id}/comments")
+async def list_feed_comments(
+    post_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+    limit: Annotated[int, Query(ge=1, le=FEED_COMMENTS_PAGE_SIZE_MAX)] = FEED_COMMENTS_PAGE_SIZE_DEFAULT,
+    cursor: str = "",
+):
+    post = await _get_feed_post(post_id)
+    query: dict = {"post_id": post["_id"]}
+    if cursor:
+        if not ObjectId.is_valid(cursor):
+            raise HTTPException(status_code=400, detail="Con trỏ phân trang không hợp lệ.")
+        query["_id"] = {"$gt": ObjectId(cursor)}
+    try:
+        comments = await feed_comment_collection.find(query).sort(
+            "_id", 1
+        ).to_list(length=limit + 1)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải bình luận.") from exc
+    has_more = len(comments) > limit
+    comments = comments[:limit]
+    profiles = await _feed_profiles([comment.get("username", "") for comment in comments])
+    return {
+        "comments": [
+            present_feed_comment(comment, username, profiles.get(comment.get("username", "")))
+            for comment in comments
+        ],
+        "next_cursor": str(comments[-1]["_id"]) if has_more and comments else None,
+        "comment_count": int(post.get("comment_count") or 0),
+    }
+
+
+@app.post("/api/feed/{post_id}/comments", status_code=201)
+async def create_feed_comment(
+    post_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+    data: FeedCommentSchema,
+):
+    post = await _get_feed_post(post_id)
+    now = _story_now()
+    try:
+        recent_count = await feed_comment_collection.count_documents(
+            {"username": username, "created_at": {"$gte": now - timedelta(hours=1)}}
+        )
+        if recent_count >= MAX_FEED_COMMENTS_PER_HOUR:
+            raise HTTPException(
+                status_code=429,
+                detail="Bạn bình luận hơi nhanh. Hãy chờ một lúc rồi thử lại.",
+            )
+        document = {
+            "post_id": post["_id"],
+            "username": username,
+            "text": data.text,
+            "created_at": now,
+        }
+        result = await feed_comment_collection.insert_one(document)
+        document["_id"] = result.inserted_id
+        await feed_post_collection.update_one(
+            {"_id": post["_id"]}, {"$inc": {"comment_count": 1}}
+        )
+        refreshed = await feed_post_collection.find_one(
+            {"_id": post["_id"]}, {"comment_count": 1}
+        )
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể gửi bình luận.") from exc
+    comment_count = int((refreshed or {}).get("comment_count") or 0)
+    profiles = await _feed_profiles([username])
+    presented = present_feed_comment(document, username, profiles.get(username))
+    await manager.broadcast_to_inboxes(
+        {
+            "type": "feed_comment_new",
+            "username": username,
+            "post_id": post_id,
+            "comment": presented,
+            "comment_count": comment_count,
+        },
+        exclude_username=username,
+    )
+    return {"status": "ok", "comment": presented, "comment_count": comment_count}
+
+
+@app.delete("/api/feed/{post_id}/comments/{comment_id}")
+async def delete_feed_comment(
+    post_id: str,
+    comment_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    post = await _get_feed_post(post_id)
+    if not ObjectId.is_valid(comment_id):
+        raise HTTPException(status_code=404, detail="Không tìm thấy bình luận.")
+    try:
+        comment = await feed_comment_collection.find_one(
+            {"_id": ObjectId(comment_id), "post_id": post["_id"]}
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải bình luận.") from exc
+    if not comment:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bình luận.")
+    # Người viết bình luận hoặc chủ bài đều xóa được.
+    if username not in {comment.get("username"), post.get("username")}:
+        raise HTTPException(status_code=403, detail="Bạn không có quyền xóa bình luận này.")
+    try:
+        await feed_comment_collection.delete_one({"_id": comment["_id"]})
+        await feed_post_collection.update_one(
+            {"_id": post["_id"], "comment_count": {"$gt": 0}},
+            {"$inc": {"comment_count": -1}},
+        )
+        refreshed = await feed_post_collection.find_one(
+            {"_id": post["_id"]}, {"comment_count": 1}
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể xóa bình luận.") from exc
+    comment_count = int((refreshed or {}).get("comment_count") or 0)
+    await manager.broadcast_to_inboxes(
+        {
+            "type": "feed_comment_deleted",
+            "username": username,
+            "post_id": post_id,
+            "comment_id": comment_id,
+            "comment_count": comment_count,
+        },
+        exclude_username=username,
+    )
+    return {"status": "ok", "comment_count": comment_count}
 
 
 UPLOAD_TYPES = {

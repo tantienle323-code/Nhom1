@@ -653,6 +653,53 @@
         "Không thể tải ảnh story.": "Couldn't load story photo.",
     });
 
+    Object.assign(EN, {
+        // Bảng tin
+        "Bảng tin": "Feed",
+        "Chia sẻ khoảnh khắc cùng cộng đồng KaratChat": "Share moments with the KaratChat community",
+        "Tải lại bảng tin": "Reload feed",
+        "Đăng bài mới": "Create a post",
+        "Bạn đang nghĩ gì?": "What's on your mind?",
+        "Nội dung bài đăng": "Post content",
+        "Ảnh bài đăng xem trước": "Post photo preview",
+        "Xóa ảnh đã chọn": "Remove selected photo",
+        "Xóa ảnh": "Remove photo",
+        "Khung xem trước camera bảng tin": "Feed camera preview",
+        "Thêm ảnh": "Add photo",
+        "Chụp": "Capture",
+        "Hủy camera": "Cancel camera",
+        "Đăng": "Post",
+        "Có bài mới": "New post available",
+        "Chưa có bài đăng nào. Hãy là người đầu tiên chia sẻ một khoảnh khắc nhé!": "No posts yet. Be the first to share a moment!",
+        "Đang tải bảng tin…": "Loading feed…",
+        "Phóng to ảnh bài đăng": "Enlarge post photo",
+        "Ảnh bài đăng": "Post photo",
+        "Tùy chọn bài đăng": "Post options",
+        "Xóa bài": "Delete post",
+        "Thích": "Like",
+        "Bình luận": "Comment",
+        "Xem thêm bình luận": "View more comments",
+        "Viết bình luận...": "Write a comment...",
+        "Viết bình luận": "Write a comment",
+        "Gửi": "Send",
+        "Xóa bình luận": "Delete comment",
+        "Xóa bình luận này?": "Delete this comment?",
+        "Đã xóa bình luận.": "Comment deleted.",
+        "Không thể xóa bình luận.": "Couldn't delete comment.",
+        "Không thể gửi bình luận.": "Couldn't send comment.",
+        "Không thể tải bình luận.": "Couldn't load comments.",
+        "Không thể cập nhật lượt thích.": "Couldn't update like.",
+        "Xóa bài đăng này? Mọi người sẽ không xem được nữa.": "Delete this post? No one will be able to view it anymore.",
+        "Đã xóa bài đăng.": "Post deleted.",
+        "Không thể xóa bài đăng.": "Couldn't delete post.",
+        "Đang đăng bài...": "Posting...",
+        "Đã đăng bài lên bảng tin.": "Posted to the feed.",
+        "Không thể đăng bài.": "Couldn't post.",
+        "Không thể tải bảng tin.": "Couldn't load the feed.",
+        "Không thể tải ảnh bài đăng.": "Couldn't load post photo.",
+        "Đóng ảnh": "Close photo",
+    });
+
     // Mẫu cho chuỗi động có biến (tên người, số đếm, thời gian tương đối...)
     const PATTERNS = [
         [/^(\d+) thành viên$/, "$1 members"],
@@ -717,6 +764,9 @@
         [/^(\d+) ngày trước$/, "$1 days ago"],
         [/^Xem story của (.+)$/, "View $1's story"],
         [/^👁 (\d+) lượt xem$/, "👁 $1 views"],
+        [/^Có (\d+) bài mới$/, "$1 new posts available"],
+        [/^♥ (\d+) lượt thích$/, "♥ $1 likes"],
+        [/^(\d+) bình luận$/, "$1 comments"],
         [/^Hôm nay$/, "Today"],
         [/^Hôm qua$/, "Yesterday"],
     ];
@@ -745,7 +795,7 @@
         ".content > span", ".bot-message-title", ".message-reply-quote",
         ".poll-question", ".poll-option-label", "#pinned-messages-preview",
         "#reply-composer-text", "#world-source-text", ".tg-group-sender",
-        "script", "style", "textarea", "[data-no-i18n]",
+        "script", "style", "[data-no-i18n]",
     ].join(",");
     const originalText = new WeakMap();
     const originalAttr = new WeakMap();
