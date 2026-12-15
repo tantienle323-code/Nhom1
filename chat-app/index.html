@@ -25,7 +25,7 @@
     <link rel="manifest" href="manifest.webmanifest">
     <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
     <link rel="apple-touch-icon" href="icon-192.png">
-    <link rel="stylesheet" href="style.css?v=20261215-dang-nhap">
+    <link rel="stylesheet" href="style.css?v=20261215-dang-nhap-2">
 </head>
 <body>
     <!-- Màn hình đăng nhập / đăng ký -->
@@ -77,20 +77,53 @@
                     </div>
                 </div>
                 <ul class="auth-features">
-                    <li>
+                    <li class="auth-feature-card is-price">
                         <span class="auth-feature-icon is-sky" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 4v15a1 1 0 0 0 1 1h15"/><path d="m7 15 4-5 3 3 5-7"/></svg></span>
-                        <span><strong>Giá vàng trực tiếp</strong><small>Theo dõi biến động ngay trong app</small></span>
+                        <span class="auth-feature-copy"><strong>Giá vàng trực tiếp</strong><small>Theo dõi biến động ngay trong app</small></span>
+                        <span class="auth-feature-visual auth-spark" aria-hidden="true">
+                            <span class="auth-spark-chip">▲ 2,4%</span>
+                            <svg viewBox="0 0 118 44" preserveAspectRatio="none" focusable="false">
+                                <defs>
+                                    <linearGradient id="auth-spark-fill" x1="0" y1="0" x2="0" y2="1">
+                                        <stop offset="0" stop-color="#34d399" stop-opacity=".34"/>
+                                        <stop offset="1" stop-color="#34d399" stop-opacity="0"/>
+                                    </linearGradient>
+                                    <linearGradient id="auth-spark-line" x1="0" y1="0" x2="1" y2="0">
+                                        <stop offset="0" stop-color="#38bdf8"/>
+                                        <stop offset="1" stop-color="#34d399"/>
+                                    </linearGradient>
+                                </defs>
+                                <path class="auth-spark-area" d="M3 36 L22 31 L39 34 L57 23 L74 27 L92 14 L114 6 L114 42 L3 42 Z"/>
+                                <path class="auth-spark-line" d="M3 36 L22 31 L39 34 L57 23 L74 27 L92 14 L114 6"/>
+                                <circle class="auth-spark-dot" cx="114" cy="6" r="3.4"/>
+                            </svg>
+                        </span>
                     </li>
-                    <li>
-                        <span class="auth-feature-icon is-coral" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3l1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4Z"/><path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9Z"/></svg></span>
-                        <span><strong>AI dự báo &amp; cảnh báo</strong><small>Bot canh giá, chạm mốc là báo bạn</small></span>
+                    <li class="auth-feature-card is-ai">
+                        <span class="auth-feature-head">
+                            <span class="auth-feature-icon is-coral" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9Z"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/></svg></span>
+                            <span class="auth-feature-copy"><strong>AI dự báo &amp; cảnh báo</strong><small>Bot canh giá, chạm mốc là báo bạn</small></span>
+                        </span>
+                        <span class="auth-feature-visual auth-ai-visual" aria-hidden="true">
+                            <span class="auth-ai-bars"><i></i><i></i><i></i><i></i><i></i></span>
+                            <span class="auth-ai-target"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1.2"/></svg></span>
+                        </span>
                     </li>
-                    <li>
-                        <span class="auth-feature-icon is-sky" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19.5v-1a5.5 5.5 0 0 1 11 0v1"/><circle cx="17" cy="9" r="2.4"/><path d="M16.5 14.6a4.6 4.6 0 0 1 4 4.4v.5"/></svg></span>
-                        <span><strong>Cộng đồng dân vàng</strong><small>Chat, story, bảng tin và video ngắn</small></span>
+                    <li class="auth-feature-card is-community">
+                        <span class="auth-feature-head">
+                            <span class="auth-feature-icon is-mix" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19.5v-1a5.5 5.5 0 0 1 11 0v1"/><circle cx="17" cy="9" r="2.4"/><path d="M16.5 14.6a4.6 4.6 0 0 1 4 4.4v.5"/></svg></span>
+                            <span class="auth-feature-copy"><strong>Cộng đồng dân vàng</strong><small>Chat, story, bảng tin và video ngắn</small></span>
+                        </span>
+                        <span class="auth-feature-visual auth-avatar-stack" aria-hidden="true">
+                            <span class="is-a">T</span><span class="is-b">A</span><span class="is-c">Q</span><span class="is-d">+</span><i></i>
+                        </span>
                     </li>
                 </ul>
-                <div class="auth-showcase-caption"><span></span> Một cuộc trò chuyện mới đang chờ bạn</div>
+                <div class="auth-bot-note">
+                    <span class="auth-bot-avatar" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="8" width="14" height="10" rx="3"/><path d="M12 8V4.8"/><circle cx="12" cy="4" r="1.4"/><circle cx="9.2" cy="13" r="1"/><circle cx="14.8" cy="13" r="1"/><path d="M9.5 16h5"/></svg><i></i></span>
+                    <span class="auth-bot-copy"><strong>Bot Giá Vàng</strong><small>Giá vừa chạm mốc bạn đặt, vào xem ngay nhé!</small></span>
+                    <span class="auth-bot-time"><i></i>Vừa xong</span>
+                </div>
             </section>
             <section class="auth-panel" aria-label="Đăng nhập hoặc đăng ký">
                 <p class="auth-panel-kicker">BẮT ĐẦU NGAY</p>
@@ -1104,7 +1137,7 @@
         </div>
     </div>
 
-    <script src="i18n.js?v=20261215-dang-nhap"></script>
-    <script src="app.js?v=20261215-dang-nhap"></script>
+    <script src="i18n.js?v=20261215-dang-nhap-2"></script>
+    <script src="app.js?v=20261215-dang-nhap-2"></script>
 </body>
 </html>

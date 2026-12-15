@@ -36,6 +36,8 @@
         "Bot canh giá, chạm mốc là báo bạn": "The bot watches prices and alerts you at your target",
         "Cộng đồng dân vàng": "Gold traders community",
         "Chat, story, bảng tin và video ngắn": "Chat, stories, feed and short videos",
+        "Giá vừa chạm mốc bạn đặt, vào xem ngay nhé!": "Gold just hit your target — come take a look!",
+        "Vừa xong": "Just now",
         "3–30 ký tự: chữ không dấu, số, dấu chấm, gạch ngang, gạch dưới.": "3–30 characters: letters, numbers, dots, dashes, underscores.",
         "Để bạn bè tìm thấy bạn bằng số điện thoại.": "So friends can find you by phone number.",
         "Ít nhất 8 ký tự.": "At least 8 characters.",
