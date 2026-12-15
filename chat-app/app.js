@@ -3,6 +3,43 @@ const WS_BASE = window.CHAT_WS_URL || `${API_BASE.startsWith("https:") ? "wss" :
 const API_URL = `${API_BASE}/api`;
 const TOKEN_KEY = "chat_access_token";
 const REFRESH_TOKEN_KEY = "chat_refresh_token";
+const REMEMBER_KEY = "karatchat_remember_login";
+const LAST_USERNAME_KEY = "karatchat_last_username";
+
+// "Ghi nhớ đăng nhập": bật -> localStorage (giữ qua lần mở sau),
+// tắt -> sessionStorage (đóng tab là hết phiên). Đọc cả hai nơi.
+function readStoredToken(key) {
+    try {
+        return localStorage.getItem(key) || sessionStorage.getItem(key) || "";
+    } catch { return ""; }
+}
+function tokenStorage() {
+    try {
+        if (sessionStorage.getItem(REFRESH_TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY)) {
+            return sessionStorage;
+        }
+    } catch { /* bỏ qua */ }
+    return localStorage;
+}
+function persistTokens(remember) {
+    const target = remember ? localStorage : sessionStorage;
+    const other = remember ? sessionStorage : localStorage;
+    try {
+        if (accessToken) target.setItem(TOKEN_KEY, accessToken);
+        if (refreshToken) target.setItem(REFRESH_TOKEN_KEY, refreshToken);
+        other.removeItem(TOKEN_KEY);
+        other.removeItem(REFRESH_TOKEN_KEY);
+        localStorage.setItem(REMEMBER_KEY, remember ? "1" : "0");
+    } catch { /* bỏ qua */ }
+}
+function clearStoredTokens() {
+    for (const store of [localStorage, sessionStorage]) {
+        try {
+            store.removeItem(TOKEN_KEY);
+            store.removeItem(REFRESH_TOKEN_KEY);
+        } catch { /* bỏ qua */ }
+    }
+}
 const THEME_KEY = "chat_theme";
 const DEFAULT_AVATAR = "https://via.placeholder.com/44";
 
@@ -36,7 +73,7 @@ let currentUsername = "";
 let myAvatarUrl = "";
 let currentTargetUser = "";
 let currentRoom = "";
-let accessToken = localStorage.getItem(TOKEN_KEY) || "";
+let accessToken = readStoredToken(TOKEN_KEY);
 let isRegisterMode = false;
 let users = [];
 let groups = [];
@@ -50,7 +87,7 @@ let reconnectTimer = null;
 let reconnectAttempts = 0;
 let reconnectingRoom = "";
 let heartbeatTimer = null;
-let refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY) || "";
+let refreshToken = readStoredToken(REFRESH_TOKEN_KEY);
 let refreshPromise = null;
 const typingUsers = new Map();
 let typingStopTimer = null;
@@ -102,6 +139,11 @@ const confirmPasswordInput = document.getElementById("confirm-password-input");
 const tabLoginBtn = document.getElementById("tab-login-btn");
 const tabRegisterBtn = document.getElementById("tab-register-btn");
 const authSubmitBtn = document.getElementById("auth-submit-btn");
+const authSubmitLabel = document.getElementById("auth-submit-label");
+const authSubmitSpinner = document.querySelector(".auth-submit-spinner");
+const authMessage = document.getElementById("auth-message");
+const authRememberInput = document.getElementById("auth-remember-input");
+const authCard = document.querySelector(".tg-auth-card");
 const authPanelTitle = document.getElementById("auth-panel-title");
 const authPanelDescription = document.getElementById("auth-panel-description");
 const logoutBtn = document.getElementById("logout-btn");
@@ -368,10 +410,10 @@ async function refreshAccessToken() {
                 const data = await response.json().catch(() => ({}));
                 if (!data.access_token) return false;
                 accessToken = data.access_token;
-                localStorage.setItem(TOKEN_KEY, accessToken);
+                tokenStorage().setItem(TOKEN_KEY, accessToken);
                 if (data.refresh_token) {
                     refreshToken = data.refresh_token;
-                    localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+                    tokenStorage().setItem(REFRESH_TOKEN_KEY, refreshToken);
                 }
                 return true;
             } catch {
@@ -439,18 +481,25 @@ function setAvatarImage(element, value) {
     }
 }
 
-function setAuthenticated(username, token, isAdmin, newRefreshToken = "") {
+function setAuthenticated(username, token, isAdmin, newRefreshToken = "", remember = null) {
     currentUsername = username;
     accessToken = token;
-    localStorage.setItem(TOKEN_KEY, token);
-    if (newRefreshToken) {
-        refreshToken = newRefreshToken;
-        localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
-    }
+    if (newRefreshToken) refreshToken = newRefreshToken;
+    const keepSession = remember === null
+        ? tokenStorage() === localStorage
+        : Boolean(remember);
+    persistTokens(keepSession);
+    try {
+        if (keepSession) localStorage.setItem(LAST_USERNAME_KEY, username);
+        else localStorage.removeItem(LAST_USERNAME_KEY);
+    } catch { /* bỏ qua */ }
+    const accountMenuName = document.getElementById("account-menu-name");
+    if (accountMenuName) accountMenuName.textContent = username;
     apiFetch(`/profile/${encodeURIComponent(username)}`)
         .then((profile) => {
             myAvatarUrl = profile.avatar_url || "";
             setAvatarImage(appRailAvatar, profile.avatar_url);
+            setAvatarImage(document.getElementById("account-menu-avatar"), profile.avatar_url);
             updateFeedComposerAvatar();
         })
         .catch((error) => console.error("Không thể tải ảnh đại diện:", error));
@@ -512,6 +561,22 @@ function connectInboxSocket() {
 function showLogin() {
     chatScreen.classList.add("hidden");
     loginScreen.classList.remove("hidden");
+    try {
+        if (authRememberInput) {
+            authRememberInput.checked = localStorage.getItem(REMEMBER_KEY) !== "0";
+        }
+        const lastUsername = localStorage.getItem(LAST_USERNAME_KEY) || "";
+        if (lastUsername && usernameInput && !usernameInput.value) {
+            usernameInput.value = lastUsername;
+        }
+    } catch { /* bỏ qua */ }
+    // Tự focus ô đầu tiên còn trống để gõ ngay (không ép trên cảm ứng nhỏ).
+    if (window.matchMedia("(min-width: 701px)").matches) {
+        setTimeout(() => {
+            if (loginScreen.classList.contains("hidden")) return;
+            (usernameInput?.value ? passwordInput : usernameInput)?.focus();
+        }, 60);
+    }
 }
 
 function signOut(reload = true) {
@@ -574,9 +639,8 @@ function signOut(reload = true) {
     if (worldOpenButton) worldOpenButton.disabled = true;
     if (perspectiveOpenButton) perspectiveOpenButton.disabled = true;
     if (groupsList) groupsList.replaceChildren();
-    localStorage.removeItem(TOKEN_KEY);
     refreshToken = "";
-    localStorage.removeItem(REFRESH_TOKEN_KEY);
+    clearStoredTokens();
     stopHeartbeat();
     typingUsers.clear();
     renderTypingIndicator();
@@ -589,79 +653,162 @@ function signOut(reload = true) {
     else showLogin();
 }
 
-if (tabLoginBtn) {
-    tabLoginBtn.addEventListener("click", () => {
-        isRegisterMode = false;
-        tabLoginBtn.classList.add("active");
-        tabLoginBtn.setAttribute("aria-pressed", "true");
-        if (tabRegisterBtn) tabRegisterBtn.classList.remove("active");
-        if (tabRegisterBtn) tabRegisterBtn.setAttribute("aria-pressed", "false");
-        if (confirmPasswordInput) {
-            confirmPasswordInput.classList.add("hidden");
-            confirmPasswordInput.required = false;
-        }
-        if (authPhoneField) authPhoneField.classList.add("hidden");
-        if (phoneInput) phoneInput.required = false;
-        if (passwordInput) passwordInput.autocomplete = "current-password";
-        if (authSubmitBtn) authSubmitBtn.innerText = "ĐĂNG NHẬP";
-        if (authPanelTitle) authPanelTitle.textContent = "Chào mừng trở lại";
-        if (authPanelDescription) authPanelDescription.textContent = "Đăng nhập để tiếp tục cuộc trò chuyện.";
+function setAuthMessage(message = "", type = "error") {
+    if (!authMessage) return;
+    authMessage.textContent = message;
+    authMessage.className = `auth-message is-${type}${message ? "" : " hidden"}`;
+}
+
+function markAuthFieldInvalid(input, invalid) {
+    if (!input) return;
+    input.setAttribute("aria-invalid", invalid ? "true" : "false");
+    input.closest(".auth-field")?.classList.toggle("is-invalid", invalid);
+}
+
+function setAuthBusy(busy) {
+    for (const el of [usernameInput, phoneInput, passwordInput, confirmPasswordInput,
+                      authRememberInput, tabLoginBtn, tabRegisterBtn, authSubmitBtn]) {
+        if (el) el.disabled = busy;
+    }
+    document.querySelectorAll("[data-password-toggle]").forEach((btn) => { btn.disabled = busy; });
+    authSubmitSpinner?.classList.toggle("hidden", !busy);
+    if (authSubmitLabel) {
+        authSubmitLabel.textContent = busy
+            ? (isRegisterMode ? "Đang tạo tài khoản…" : "Đang đăng nhập…")
+            : (isRegisterMode ? "ĐĂNG KÝ" : "ĐĂNG NHẬP");
+    }
+    authForm?.setAttribute("aria-busy", busy ? "true" : "false");
+}
+
+function setAuthMode(register) {
+    isRegisterMode = register;
+    authCard?.classList.toggle("is-register", register);
+    for (const [btn, active] of [[tabLoginBtn, !register], [tabRegisterBtn, register]]) {
+        if (!btn) continue;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", String(active));
+    }
+    document.querySelectorAll(".auth-register-only").forEach((el) => {
+        el.classList.toggle("hidden", !register);
+    });
+    if (phoneInput) phoneInput.required = register;
+    if (confirmPasswordInput) confirmPasswordInput.required = register;
+    if (passwordInput) passwordInput.autocomplete = register ? "new-password" : "current-password";
+    if (authPanelTitle) {
+        authPanelTitle.textContent = register ? "Tạo tài khoản" : "Chào mừng trở lại";
+    }
+    if (authPanelDescription) {
+        authPanelDescription.textContent = register
+            ? "Tạo tài khoản để bắt đầu kết nối."
+            : "Đăng nhập để tiếp tục cuộc trò chuyện.";
+    }
+    setAuthMessage("");
+    for (const input of [usernameInput, phoneInput, passwordInput, confirmPasswordInput]) {
+        markAuthFieldInvalid(input, false);
+    }
+    setAuthBusy(false);
+}
+
+tabLoginBtn?.addEventListener("click", () => setAuthMode(false));
+tabRegisterBtn?.addEventListener("click", () => setAuthMode(true));
+
+// Hiện/ẩn mật khẩu (nút con mắt trong ô nhập).
+document.querySelectorAll("[data-password-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+        const input = document.getElementById(btn.dataset.passwordToggle);
+        if (!input) return;
+        const show = input.type === "password";
+        input.type = show ? "text" : "password";
+        btn.setAttribute("aria-pressed", String(show));
+        btn.classList.toggle("is-visible", show);
+        input.focus();
+    });
+});
+
+// Gõ lại thì bỏ viền đỏ + thông báo lỗi cũ.
+for (const input of [usernameInput, phoneInput, passwordInput, confirmPasswordInput]) {
+    input?.addEventListener("input", () => {
+        markAuthFieldInvalid(input, false);
+        if (authMessage && !authMessage.classList.contains("is-success")) setAuthMessage("");
     });
 }
 
-if (tabRegisterBtn) {
-    tabRegisterBtn.addEventListener("click", () => {
-        isRegisterMode = true;
-        tabRegisterBtn.classList.add("active");
-        tabRegisterBtn.setAttribute("aria-pressed", "true");
-        if (tabLoginBtn) tabLoginBtn.classList.remove("active");
-        if (tabLoginBtn) tabLoginBtn.setAttribute("aria-pressed", "false");
-        if (confirmPasswordInput) {
-            confirmPasswordInput.classList.remove("hidden");
-            confirmPasswordInput.required = true;
-        }
-        if (authPhoneField) authPhoneField.classList.remove("hidden");
-        if (phoneInput) phoneInput.required = true;
-        if (passwordInput) passwordInput.autocomplete = "new-password";
-        if (authSubmitBtn) authSubmitBtn.innerText = "ĐĂNG KÝ";
-        if (authPanelTitle) authPanelTitle.textContent = "Tạo tài khoản";
-        if (authPanelDescription) authPanelDescription.textContent = "Tạo tài khoản để bắt đầu kết nối.";
-    });
+function validateAuthForm() {
+    const username = usernameInput.value.trim();
+    const password = passwordInput.value;
+    const phone = phoneInput?.value.trim() || "";
+    const fail = (input, message) => {
+        markAuthFieldInvalid(input, true);
+        setAuthMessage(message);
+        input?.focus();
+        return null;
+    };
+    if (!username) return fail(usernameInput, "Bạn nhập tên tài khoản giúp mình nhé.");
+    if (!/^[A-Za-z0-9._-]{3,30}$/.test(username)) {
+        return fail(usernameInput, "Tên tài khoản gồm 3–30 ký tự: chữ không dấu, số, dấu chấm, gạch ngang hoặc gạch dưới.");
+    }
+    if (isRegisterMode && !/^[+0-9][0-9\s.()-]{7,22}$/.test(phone)) {
+        return fail(phoneInput, "Số điện thoại chưa đúng định dạng, ví dụ 0912345678.");
+    }
+    if (!password) return fail(passwordInput, "Bạn nhập mật khẩu giúp mình nhé.");
+    if (password.length < 8) return fail(passwordInput, "Mật khẩu phải có ít nhất 8 ký tự.");
+    if (isRegisterMode && password !== confirmPasswordInput.value) {
+        return fail(confirmPasswordInput, "Mật khẩu xác nhận chưa khớp với mật khẩu ở trên.");
+    }
+    return { username, password, phone };
+}
+
+function friendlyAuthError(error) {
+    const raw = String(error?.message || "");
+    if (raw.includes("Sai tài khoản hoặc mật khẩu")) {
+        return "Tên tài khoản hoặc mật khẩu chưa đúng. Bạn kiểm tra lại nhé.";
+    }
+    if (raw.includes("đã được đăng ký")) {
+        return "Tên tài khoản hoặc số điện thoại đã có người dùng. Bạn thử tên khác nhé.";
+    }
+    if (raw.includes("quá nhiều lần")) return raw;
+    if (error instanceof TypeError || /failed to fetch|network/i.test(raw)) {
+        return "Không kết nối được tới máy chủ. Bạn kiểm tra mạng rồi thử lại nhé.";
+    }
+    return raw || "Có lỗi xảy ra, bạn thử lại sau ít phút nhé.";
 }
 
 if (authForm) {
     authForm.addEventListener("submit", async (event) => {
         event.preventDefault();
-        const username = usernameInput.value.trim();
-        const password = passwordInput.value;
-        const phone = phoneInput?.value.trim() || "";
-
+        const data = validateAuthForm();
+        if (!data) return;
+        const remember = authRememberInput ? authRememberInput.checked : true;
+        setAuthMessage("");
+        setAuthBusy(true);
         try {
             if (isRegisterMode) {
-                if (password !== confirmPasswordInput.value) {
-                    alert("Mật khẩu xác nhận không khớp.");
-                    return;
-                }
                 await apiFetch("/register", {
                     method: "POST",
-                    body: JSON.stringify({ username, password, phone }),
+                    body: JSON.stringify(data),
                 });
-                alert("Đăng ký thành công. Hãy đăng nhập để tiếp tục.");
-                if (tabLoginBtn) tabLoginBtn.click();
-                passwordInput.value = "";
-                confirmPasswordInput.value = "";
+                setAuthMode(false);
+                if (usernameInput) usernameInput.value = data.username;
+                if (passwordInput) passwordInput.value = "";
+                if (confirmPasswordInput) confirmPasswordInput.value = "";
                 if (phoneInput) phoneInput.value = "";
+                setAuthMessage("Đăng ký thành công! Bạn đăng nhập để vào KaratChat nhé.", "success");
+                passwordInput?.focus();
                 return;
             }
-
             const result = await apiFetch("/login", {
                 method: "POST",
-                body: JSON.stringify({ username, password }),
+                body: JSON.stringify({ username: data.username, password: data.password }),
             });
-            setAuthenticated(result.username, result.access_token, result.is_admin, result.refresh_token);
-            passwordInput.value = "";
+            setAuthenticated(result.username, result.access_token, result.is_admin,
+                result.refresh_token, remember);
+            if (passwordInput) passwordInput.value = "";
         } catch (error) {
-            alert(error.message || "Không thể kết nối Backend.");
+            setAuthMessage(friendlyAuthError(error));
+            markAuthFieldInvalid(passwordInput, true);
+            passwordInput?.select();
+        } finally {
+            setAuthBusy(false);
         }
     });
 }
@@ -4386,7 +4533,59 @@ document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && cameraModal && !cameraModal.classList.contains("hidden")) closeCamera();
 });
 
-if (logoutBtn) logoutBtn.addEventListener("click", () => signOut());
+const logoutConfirmModal = document.getElementById("logout-confirm-modal");
+const logoutConfirmBtn = document.getElementById("logout-confirm-btn");
+const logoutCancelBtn = document.getElementById("logout-cancel-btn");
+const accountMenu = document.getElementById("account-menu");
+
+function closeAccountMenu() {
+    accountMenu?.classList.add("hidden");
+    appRailAvatarButton?.setAttribute("aria-expanded", "false");
+}
+
+function openLogoutConfirm() {
+    closeAccountMenu();
+    profileModal?.classList.add("hidden");
+    logoutConfirmModal?.classList.remove("hidden");
+    setTimeout(() => logoutCancelBtn?.focus(), 40);
+}
+
+function closeLogoutConfirm() {
+    logoutConfirmModal?.classList.add("hidden");
+}
+
+if (logoutBtn) logoutBtn.addEventListener("click", openLogoutConfirm);
+logoutCancelBtn?.addEventListener("click", closeLogoutConfirm);
+logoutConfirmBtn?.addEventListener("click", () => {
+    closeLogoutConfirm();
+    signOut();
+});
+logoutConfirmModal?.addEventListener("click", (event) => {
+    if (event.target === logoutConfirmModal) closeLogoutConfirm();
+});
+document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (logoutConfirmModal && !logoutConfirmModal.classList.contains("hidden")) {
+        closeLogoutConfirm();
+    } else {
+        closeAccountMenu();
+    }
+});
+document.addEventListener("click", (event) => {
+    if (!accountMenu || accountMenu.classList.contains("hidden")) return;
+    if (!accountMenu.contains(event.target) && !appRailAvatarButton?.contains(event.target)) {
+        closeAccountMenu();
+    }
+});
+document.getElementById("account-menu-profile-btn")?.addEventListener("click", () => {
+    closeAccountMenu();
+    openProfilePage(currentUsername);
+});
+document.getElementById("account-menu-settings-btn")?.addEventListener("click", () => {
+    closeAccountMenu();
+    document.getElementById("my-profile-modal-btn")?.click();
+});
+document.getElementById("account-menu-logout-btn")?.addEventListener("click", openLogoutConfirm);
 if (userSearch) userSearch.addEventListener("input", renderUsersList);
 if (userSearch) userSearch.addEventListener("input", renderGroupsList);
 document.addEventListener("visibilitychange", () => {
@@ -4615,7 +4814,17 @@ async function openMyProfile() {
 }
 
 myProfileBtn?.addEventListener("click", openMyProfile);
-appRailAvatarButton?.addEventListener("click", () => openProfilePage(currentUsername));
+appRailAvatarButton?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const menu = document.getElementById("account-menu");
+    if (!menu) {
+        openProfilePage(currentUsername);
+        return;
+    }
+    const willOpen = menu.classList.contains("hidden");
+    menu.classList.toggle("hidden", !willOpen);
+    appRailAvatarButton.setAttribute("aria-expanded", String(willOpen));
+});
 
 if (profileAvatarFile) {
     profileAvatarFile.addEventListener("change", () => {
@@ -6572,10 +6781,18 @@ leaderboardGotoRoomButton?.addEventListener("click", () => {
 
 // Kiểm tra phiên đăng nhập hiện tại khi khởi chạy ứng dụng
 if (accessToken) {
-    apiFetch("/profile/me").then(user => {
+    apiFetch("/me").then(user => {
         setAuthenticated(user.username, accessToken, user.is_admin);
-    }).catch(() => {
-        signOut(false);
+    }).catch((error) => {
+        // Chỉ xóa phiên khi token thật sự hỏng/hết hạn; lỗi mạng tạm thời
+        // thì giữ token, hiện màn đăng nhập để người dùng thử lại.
+        const message = String(error?.message || "");
+        if (/hết hạn|không hợp lệ|không còn tồn tại|đăng nhập lại/i.test(message)) {
+            signOut(false);
+        } else {
+            showLogin();
+            setAuthMessage("Không kết nối được tới máy chủ. Bạn kiểm tra mạng rồi thử lại nhé.");
+        }
     });
 } else {
     showLogin();
