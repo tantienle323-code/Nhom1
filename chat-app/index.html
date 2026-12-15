@@ -17,7 +17,15 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=20261214-bang-tin">
+    <meta name="theme-color" content="#0ea5e9">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="KaratChat">
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+    <link rel="apple-touch-icon" href="icon-192.png">
+    <link rel="stylesheet" href="style.css?v=20261215-day-du">
 </head>
 <body>
     <!-- Màn hình đăng nhập / đăng ký -->
@@ -95,12 +103,20 @@
             <button id="rail-leaderboard-btn" class="app-rail-button" type="button" aria-label="Bảng xếp hạng dự đoán giá vàng" title="Bảng xếp hạng dự đoán">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0Z"/><path d="M7 6H4a1 1 0 0 0-1 1c0 2.2 1.8 4 4 4M17 6h3a1 1 0 0 1 1 1c0 2.2-1.8 4-4 4"/></svg>
             </button>
+            <button id="rail-notify-btn" class="app-rail-button" type="button" aria-label="Thông báo đẩy" title="Thông báo đẩy: tắt">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16v-5a6 6 0 1 1 12 0v5l1.5 3h-15Z"/><path d="M10 21a2.2 2.2 0 0 0 4 0"/></svg>
+                <span id="rail-notify-dot" class="rail-notify-dot hidden" aria-hidden="true"></span>
+            </button>
+            <button id="rail-gold-alert-btn" class="app-rail-button" type="button" aria-label="Cảnh báo giá vàng" title="Cảnh báo giá vàng">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1" fill="currentColor"/></svg>
+            </button>
             <span class="app-rail-divider"></span>
             <button id="rail-files-btn" class="app-rail-button" type="button" aria-label="Ảnh và tệp đã chia sẻ" title="Ảnh và tệp đã chia sẻ">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5Z"/><path d="M4 5.5v15M8 7h8M8 10h6"/></svg>
             </button>
             <button id="rail-create-group-btn" class="app-rail-button" type="button" aria-label="Tìm và kết bạn bằng số điện thoại" title="Tìm bạn">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3.5 19v-1a5.5 5.5 0 0 1 11 0v1M18 8v6M15 11h6"/></svg>
+                <span id="rail-friend-badge" class="rail-friend-badge hidden" aria-hidden="true"></span>
             </button>
             <button id="theme-toggle-btn" class="app-rail-button" data-theme-toggle type="button" aria-label="Chuyển giao diện sáng hoặc tối" aria-pressed="false" title="Giao diện sáng/tối">☀️</button>
             <div class="lang-toggle lang-toggle-rail" data-lang-toggle role="group" aria-label="Ngôn ngữ / Language">
@@ -290,6 +306,7 @@
                     <strong>Bảng tin</strong>
                     <small>Chia sẻ khoảnh khắc cùng cộng đồng KaratChat</small>
                 </div>
+                <button id="feed-reels-btn" class="gold-dashboard-action" type="button" title="Xem video ngắn">🎬 Video ngắn</button>
                 <button id="feed-refresh-btn" class="gold-dashboard-action" type="button" title="Tải lại bảng tin">↻ Tải lại</button>
             </header>
             <div id="feed-scroll" class="feed-scroll">
@@ -301,6 +318,7 @@
                         </div>
                         <div id="feed-composer-preview-wrap" class="feed-composer-preview-wrap hidden">
                             <img id="feed-composer-preview" class="feed-composer-preview" alt="Ảnh bài đăng xem trước" />
+                            <video id="feed-composer-video-preview" class="feed-composer-video-preview hidden" controls playsinline muted aria-label="Video xem trước"></video>
                             <button id="feed-composer-remove-photo-btn" class="feed-composer-remove-photo" type="button" aria-label="Xóa ảnh đã chọn" title="Xóa ảnh">×</button>
                         </div>
                         <video id="feed-camera-preview" class="feed-camera-preview hidden" autoplay playsinline aria-label="Khung xem trước camera bảng tin"></video>
@@ -314,9 +332,18 @@
                                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l1.5-2h7L17 7h3v12H4Z"/><circle cx="12" cy="13" r="4"/></svg>
                                 <span>Chụp ảnh</span>
                             </button>
+                            <button id="feed-add-video-btn" class="feed-composer-tool" type="button">
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2.5"/><path d="m16 10.5 5-3v9l-5-3"/></svg>
+                                <span>Thêm video</span>
+                            </button>
+                            <button id="feed-record-video-btn" class="feed-composer-tool" type="button">
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="8.5"/></svg>
+                                <span>Quay video</span>
+                            </button>
                             <button id="feed-capture-btn" class="feed-composer-tool hidden" type="button">Chụp</button>
                             <button id="feed-camera-cancel-btn" class="feed-composer-tool hidden" type="button">Hủy camera</button>
                             <input id="feed-file-input" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />
+                            <input id="feed-video-input" type="file" accept="video/mp4,video/webm,video/quicktime" class="hidden" />
                             <button id="feed-post-btn" class="feed-post-btn" type="button" disabled>Đăng</button>
                         </div>
                     </section>
@@ -329,6 +356,77 @@
             </div>
         </section>
     </div>
+
+
+        <!-- Trang cá nhân kiểu Facebook -->
+        <section id="profile-panel" class="profile-panel hidden" aria-label="Trang cá nhân">
+            <header class="feed-header">
+                <button id="profile-back-btn" class="gold-dashboard-back" type="button">← Quay lại chat</button>
+                <div class="gold-dashboard-heading">
+                    <strong>Trang cá nhân</strong>
+                    <small id="profile-panel-subtitle">Hồ sơ KaratChat</small>
+                </div>
+            </header>
+            <div id="profile-scroll" class="profile-scroll">
+                <div class="profile-column">
+                    <div class="profile-cover-wrap">
+                        <img id="profile-cover-img" class="profile-cover-img hidden" alt="Ảnh bìa" />
+                        <div id="profile-cover-placeholder" class="profile-cover-placeholder" aria-hidden="true"></div>
+                        <button id="profile-cover-btn" class="profile-cover-btn hidden" type="button">📷 Đổi ảnh bìa</button>
+                        <input id="profile-cover-input" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" class="hidden" />
+                    </div>
+                    <div class="profile-head">
+                        <div class="profile-avatar-wrap">
+                            <img id="profile-page-avatar" class="profile-page-avatar" src="https://via.placeholder.com/160" alt="Ảnh đại diện" />
+                            <button id="profile-avatar-btn" class="profile-avatar-btn hidden" type="button" title="Đổi ảnh đại diện" aria-label="Đổi ảnh đại diện">📷</button>
+                            <input id="profile-avatar-page-input" type="file" accept="image/jpeg,image/png,image/webp" capture="user" class="hidden" />
+                        </div>
+                        <div class="profile-identity">
+                            <h2 id="profile-display-name" data-no-i18n></h2>
+                            <p id="profile-username-line" data-no-i18n></p>
+                            <p id="profile-bio-line" data-no-i18n></p>
+                        </div>
+                        <div class="profile-actions">
+                            <button id="profile-edit-btn" class="profile-primary-btn hidden" type="button">✏️ Sửa hồ sơ</button>
+                            <button id="profile-friend-btn" class="profile-primary-btn hidden" type="button">➕ Kết bạn</button>
+                            <button id="profile-follow-btn" class="profile-secondary-btn hidden" type="button">Theo dõi</button>
+                            <button id="profile-message-btn" class="profile-primary-btn hidden" type="button">💬 Nhắn tin</button>
+                        </div>
+                    </div>
+                    <form id="profile-edit-form" class="profile-edit-form hidden">
+                        <label>Tên hiển thị
+                            <input id="profile-edit-name" type="text" maxlength="60" placeholder="Tên hiển thị của bạn" />
+                        </label>
+                        <label>Tiểu sử
+                            <textarea id="profile-edit-bio" rows="3" maxlength="160" placeholder="Giới thiệu ngắn về bạn..."></textarea>
+                        </label>
+                        <p id="profile-edit-status" class="feed-composer-status" aria-live="polite"></p>
+                        <div class="profile-edit-actions">
+                            <button id="profile-edit-cancel" class="btn-cancel" type="button">Hủy</button>
+                            <button id="profile-edit-save" class="profile-primary-btn" type="submit">Lưu hồ sơ</button>
+                        </div>
+                    </form>
+                    <div class="profile-stats" role="group" aria-label="Thống kê">
+                        <div><strong id="profile-stat-posts">0</strong><span>Bài đăng</span></div>
+                        <div><strong id="profile-stat-stories">0</strong><span>Story</span></div>
+                        <div><strong id="profile-stat-friends">0</strong><span>Bạn bè</span></div>
+                        <div><strong id="profile-stat-followers">0</strong><span>Người theo dõi</span></div>
+                        <div><strong id="profile-stat-following">0</strong><span>Đang theo dõi</span></div>
+                    </div>
+                    <section id="profile-stories-section" class="profile-section hidden">
+                        <h3>Story đang hiển thị</h3>
+                        <div id="profile-stories" class="profile-stories"></div>
+                    </section>
+                    <section class="profile-section">
+                        <h3>Ảnh và bài đăng</h3>
+                        <div id="profile-grid" class="profile-grid"></div>
+                        <p id="profile-posts-empty" class="feed-empty hidden">Chưa có bài đăng nào.</p>
+                    </section>
+                    <div id="profile-posts" class="feed-list"></div>
+                    <button id="profile-load-more" class="feed-load-more-comments hidden" type="button">Xem thêm bài đăng</button>
+                </div>
+            </div>
+        </section>
 
     <!-- Phóng to ảnh bài đăng -->
     <div id="feed-lightbox" class="feed-lightbox hidden" role="dialog" aria-modal="true" aria-label="Ảnh bài đăng">
@@ -400,6 +498,8 @@
             </header>
             <img id="story-viewer-image" class="story-viewer-image" alt="Ảnh story" />
             <p id="story-viewer-caption" class="story-viewer-caption hidden" data-no-i18n></p>
+            <div id="story-reaction-bar" class="story-reaction-bar hidden" role="group" aria-label="Thả cảm xúc cho story"></div>
+            <div id="story-reaction-summary" class="story-reaction-summary hidden"></div>
             <button id="story-viewer-prev" class="story-viewer-zone story-viewer-zone-prev" type="button" aria-label="Story trước"></button>
             <button id="story-viewer-next" class="story-viewer-zone story-viewer-zone-next" type="button" aria-label="Story tiếp theo"></button>
         </div>
@@ -426,6 +526,16 @@
                 <input type="url" id="profile-avatar-input" placeholder="Hoặc nhập URL ảnh đại diện..." />
                 <input type="text" id="profile-bio-input" placeholder="Mô tả tiểu sử..." />
             </div>
+            <section class="push-settings" aria-label="Thông báo đẩy">
+                <div class="push-settings-row">
+                    <div>
+                        <strong>🔔 Thông báo đẩy</strong>
+                        <p id="push-status-text">Đang kiểm tra trạng thái thông báo…</p>
+                    </div>
+                    <button id="push-toggle-btn" class="btn-telegram push-toggle-btn" type="button">Bật thông báo</button>
+                </div>
+                <p id="push-ios-hint" class="push-ios-hint hidden">Trên iPhone/iPad: bấm nút Chia sẻ của Safari rồi chọn “Thêm vào Màn hình chính”, mở KaratChat từ biểu tượng ngoài màn hình chính rồi bật thông báo tại đây.</p>
+            </section>
             <div class="tg-modal-actions">
                 <button id="logout-btn" class="btn-cancel profile-logout-btn" type="button">ĐĂNG XUẤT</button>
                 <button id="save-profile-btn" class="btn-telegram">LƯU</button>
@@ -447,6 +557,10 @@
                 <section class="friend-list-section">
                     <h3>Lời mời kết bạn</h3>
                     <div id="friend-requests-list" class="friend-items-list"></div>
+                </section>
+                <section class="friend-list-section">
+                    <h3>Gợi ý kết bạn</h3>
+                    <div id="friend-suggestions-list" class="friend-items-list"></div>
                 </section>
                 <section class="friend-list-section">
                     <h3>Bạn bè và người đã tìm</h3>
@@ -841,7 +955,45 @@
             </div>
         </section>
     </aside>
-    <script src="i18n.js?v=20261214-bang-tin"></script>
-    <script src="app.js?v=20261214-bang-tin"></script>
+    <div id="gold-alert-modal" class="modal-overlay hidden">
+        <section class="friends-modal-card gold-alert-card" role="dialog" aria-modal="true" aria-labelledby="gold-alert-title">
+            <button id="gold-alert-close-btn" class="world-close-btn" type="button" aria-label="Đóng">×</button>
+            <p class="world-eyebrow">CẢNH BÁO GIÁ VÀNG</p>
+            <h2 id="gold-alert-title">Đặt mốc giá, bot canh giúp bạn</h2>
+            <p class="gold-alert-intro">Giá vàng thế giới GC=F (USD/oz) chạm mốc là Bot Giá Vàng nhắn riêng và đẩy thông báo cho bạn.</p>
+            <p id="gold-alert-current" class="gold-alert-current" aria-live="polite"></p>
+            <form id="gold-alert-form" class="gold-alert-form">
+                <label>Điều kiện
+                    <select id="gold-alert-direction">
+                        <option value="above">Chạm lên (giá ≥ mốc)</option>
+                        <option value="below">Chạm xuống (giá ≤ mốc)</option>
+                    </select>
+                </label>
+                <label>Mốc giá (USD/oz)
+                    <input id="gold-alert-price" type="number" min="1" step="0.01" inputmode="decimal" placeholder="Ví dụ: 3500" required />
+                </label>
+                <label class="gold-alert-repeat">
+                    <input id="gold-alert-repeat" type="checkbox" />
+                    <span>Lặp lại mỗi lần giá chạm mốc</span>
+                </label>
+                <button class="btn-telegram" type="submit">Tạo cảnh báo</button>
+            </form>
+            <p id="gold-alert-status" class="friend-search-status" aria-live="polite"></p>
+            <div id="gold-alert-list" class="gold-alert-list"></div>
+        </section>
+    </div>
+
+    <div id="reel-overlay" class="reel-overlay hidden" role="dialog" aria-modal="true" aria-label="Video ngắn">
+        <button id="reel-close-btn" class="reel-close-btn" type="button" aria-label="Đóng video ngắn">×</button>
+        <div id="reel-track" class="reel-track"></div>
+        <p id="reel-empty" class="reel-empty hidden">Chưa có video ngắn nào. Hãy đăng video đầu tiên ở Bảng tin nhé!</p>
+        <div class="reel-nav">
+            <button id="reel-prev-btn" type="button" aria-label="Video trước">▲</button>
+            <button id="reel-next-btn" type="button" aria-label="Video tiếp theo">▼</button>
+        </div>
+    </div>
+
+    <script src="i18n.js?v=20261215-day-du"></script>
+    <script src="app.js?v=20261215-day-du"></script>
 </body>
 </html>

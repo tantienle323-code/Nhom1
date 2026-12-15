@@ -2847,12 +2847,20 @@ class FakeStoryCursor:
         self.documents.sort(key=lambda doc: doc.get(key), reverse=direction < 0)
         return self
 
+    def limit(self, count):
+        self.documents = self.documents[:count]
+        return self
+
     async def to_list(self, length):
         return self.documents[:length]
 
 
 def _story_query_matches(document, query):
     for key, condition in query.items():
+        if key == "$or":
+            if not any(_story_query_matches(document, option) for option in condition):
+                return False
+            continue
         value = document.get(key)
         if isinstance(condition, dict):
             for operator, operand in condition.items():
@@ -2865,6 +2873,10 @@ def _story_query_matches(document, query):
                 if operator == "$lte" and not (value is not None and value <= operand):
                     return False
                 if operator == "$in" and value not in operand:
+                    return False
+                if operator == "$nin" and value in operand:
+                    return False
+                if operator == "$exists" and (key in document) != bool(operand):
                     return False
                 if operator == "$ne":
                     # Mongo: khớp khi giá trị khác operand; với mảng là
@@ -2900,7 +2912,16 @@ class FakeStoryCollection:
     async def find_one(self, query, projection=None):
         for document in self.documents:
             if _story_query_matches(document, query):
-                return dict(document)
+                item = dict(document)
+                if projection:
+                    if any(v == 1 for k, v in projection.items() if k != "_id"):
+                        item = {k: item[k] for k, v in projection.items()
+                                if v == 1 and k in item}
+                    else:
+                        for key, value in projection.items():
+                            if value == 0:
+                                item.pop(key, None)
+                return item
         return None
 
     def find(self, query, projection=None):
@@ -2910,23 +2931,23 @@ class FakeStoryCollection:
                 continue
             item = dict(document)
             if projection:
-                if any(value == 0 for value in projection.values()):
-                    for key, value in projection.items():
-                        if value == 0:
-                            item.pop(key, None)
-                else:
+                if any(value == 1 for key, value in projection.items() if key != "_id"):
                     item = {
                         key: item[key]
                         for key, value in projection.items()
                         if value == 1 and key in item
                     }
+                else:
+                    for key, value in projection.items():
+                        if value == 0:
+                            item.pop(key, None)
             matched.append(item)
         return FakeStoryCursor(matched)
 
     async def count_documents(self, query):
         return sum(1 for doc in self.documents if _story_query_matches(doc, query))
 
-    async def update_one(self, query, update):
+    async def update_one(self, query, update, upsert=False):
         class Result:
             modified_count = 0
 
@@ -2945,6 +2966,14 @@ class FakeStoryCollection:
                     document[key] = value
                 Result.modified_count = 1
                 return Result()
+        if upsert:
+            document = {
+                key: value for key, value in query.items()
+                if not isinstance(value, dict)
+            }
+            document.update(update.get("$set", {}))
+            self.documents.append(document)
+            Result.modified_count = 1
         return Result()
 
     async def delete_one(self, query):
@@ -3103,12 +3132,145 @@ class StoryTests(unittest.IsolatedAsyncioTestCase):
             await main.get_story_image("khong-phai-id", "bob")
         self.assertEqual(error.exception.status_code, 404)
 
+    async def test_story_reaction_set_change_remove_owner_counts(self):
+        story = _story_document("alice")
+        self.stories.documents = [story]
+        story_id = str(story["_id"])
+        send = AsyncMock(return_value=True)
+        with patch.object(main.manager, "send_to_user_anywhere", send):
+            result = await main.react_to_story(
+                story_id, main.ReactionSchema(reaction="haha"), "bob"
+            )
+            self.assertEqual(result["my_reaction"], "haha")
+            self.assertEqual(result["reaction_count"], 1)
+            result = await main.react_to_story(
+                story_id, main.ReactionSchema(reaction="love"), "bob"
+            )
+            self.assertEqual(result["reaction_counts"], {"love": 1})
+            # Chủ story thấy số lượng, người xem chỉ thấy của mình.
+            own = await main.get_story(story_id, "alice")
+            self.assertEqual(own["story"]["reaction_count"], 1)
+            self.assertEqual(own["story"]["reactions_top"], ["love"])
+            other = await main.get_story(story_id, "bob")
+            self.assertEqual(other["story"]["my_reaction"], "love")
+            self.assertIsNone(other["story"]["reaction_count"])
+            # Bấm lại cùng loại thì bỏ; chủ story không tự thả được.
+            result = await main.react_to_story(
+                story_id, main.ReactionSchema(reaction="love"), "bob"
+            )
+            self.assertIsNone(result["my_reaction"])
+            self.assertEqual(result["reaction_count"], 0)
+            with self.assertRaises(HTTPException) as error:
+                await main.react_to_story(
+                    story_id, main.ReactionSchema(reaction="love"), "alice"
+                )
+            self.assertEqual(error.exception.status_code, 400)
+        # Realtime chỉ gửi cho chủ story.
+        self.assertTrue(send.await_count >= 1)
+        self.assertEqual(send.await_args.args[0], "alice")
+        self.assertEqual(send.await_args.args[1]["type"], "story_reaction")
+
     async def test_story_image_returns_bytes(self):
         story = _story_document("alice")
         self.stories.documents = [story]
         response = await main.get_story_image(str(story["_id"]), "bob")
         self.assertEqual(response.body, JPEG_BYTES)
         self.assertEqual(response.media_type, "image/jpeg")
+
+
+class ProfilePageTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import datetime
+
+        self.users = FakeStoryCollection([
+            {"username": "alice", "display_name": "Alice Vàng", "bio": "Mê vàng",
+             "avatar_url": "", "phone": "+84912345678",
+             "created_at": datetime.datetime.now(datetime.timezone.utc)},
+            {"username": "bob", "avatar_url": ""},
+        ])
+        self.media = FakeStoryCollection()
+        self.posts = FakeStoryCollection()
+        self.stories = FakeStoryCollection()
+        self.friend_requests = FakeStoryCollection([
+            {"sender": "alice", "recipient": "bob", "status": "accepted"},
+            {"sender": "alice", "recipient": "carol", "status": "pending"},
+        ])
+        self.patches = [
+            patch.object(main, "user_collection", self.users),
+            patch.object(main, "profile_media_collection", self.media),
+            patch.object(main, "feed_post_collection", self.posts),
+            patch.object(main, "story_collection", self.stories),
+            patch.object(main, "friend_request_collection", self.friend_requests),
+            patch.object(main, "follow_collection", FakeCollection2()),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self.patches:
+            item.stop()
+
+    async def test_profile_page_stats_and_posts(self):
+        self.posts.documents = [
+            _feed_post_document("alice", caption="Bài một"),
+            _feed_post_document("alice", caption="Bài hai"),
+            _feed_post_document("bob", caption="Bài của Bob"),
+        ]
+        self.stories.documents = [_story_document("alice"), _story_document("bob")]
+        page = await main.get_profile_page("alice", "bob")
+        self.assertEqual(page["profile"]["display_name"], "Alice Vàng")
+        self.assertFalse(page["profile"]["is_me"])
+        self.assertNotIn("phone", page["profile"])
+        self.assertEqual(page["stats"], {
+            "post_count": 2, "story_count": 1, "friend_count": 1,
+            "follower_count": 0, "following_count": 0,
+        })
+        self.assertEqual(page["relationship"]["friend_status"], "friends")
+        self.assertEqual(len(page["stories"]), 1)
+        posts = await main.list_profile_posts("alice", "bob", limit=10, cursor="")
+        self.assertEqual(len(posts["posts"]), 2)
+        self.assertTrue(all(post["username"] == "alice" for post in posts["posts"]))
+        with self.assertRaises(HTTPException) as error:
+            await main.get_profile_page("khong-co", "bob")
+        self.assertEqual(error.exception.status_code, 404)
+
+    async def test_upload_cover_and_avatar_stored_in_mongo(self):
+        cover = await main.upload_my_cover(FakeUpload(JPEG_BYTES), "alice")
+        self.assertTrue(cover["cover_url"].startswith("/api/profile/alice/cover?v="))
+        avatar = await main.upload_my_avatar(FakeUpload(JPEG_BYTES), "alice")
+        self.assertTrue(avatar["avatar_url"].startswith("/api/profile/alice/avatar?v="))
+        alice = self.users.documents[0]
+        self.assertEqual(alice["cover_url"], cover["cover_url"])
+        self.assertEqual(alice["avatar_url"], avatar["avatar_url"])
+        response = await main.get_profile_cover("alice", "bob")
+        self.assertEqual(response.body, JPEG_BYTES)
+        # Đổi ảnh bìa lần nữa ghi đè, không tạo bản ghi trùng.
+        await main.upload_my_cover(FakeUpload(JPEG_BYTES), "alice")
+        covers = [doc for doc in self.media.documents if doc["kind"] == "cover"]
+        self.assertEqual(len(covers), 1)
+        with self.assertRaises(HTTPException) as error:
+            await main.upload_my_cover(FakeUpload(b"not an image"), "alice")
+        self.assertEqual(error.exception.status_code, 400)
+        oversized = b"\xff\xd8\xff" + b"\x00" * (main.MAX_PROFILE_IMAGE_BYTES + 1)
+        with self.assertRaises(HTTPException) as error:
+            await main.upload_my_avatar(FakeUpload(oversized), "alice")
+        self.assertEqual(error.exception.status_code, 413)
+
+    async def test_update_display_name_keeps_phone(self):
+        await main.update_profile(
+            "alice",
+            main.UpdateProfileSchema(display_name="  Alice Mới  ", bio="Bio mới", avatar_url=""),
+            "alice",
+        )
+        alice = self.users.documents[0]
+        self.assertEqual(alice["display_name"], "Alice Mới")
+        self.assertEqual(alice["bio"], "Bio mới")
+        self.assertEqual(alice["phone"], "+84912345678")
+        with self.assertRaises(HTTPException) as error:
+            await main.update_profile(
+                "alice", main.UpdateProfileSchema(display_name="Hack"), "bob"
+            )
+        self.assertEqual(error.exception.status_code, 403)
 
 
 def _feed_post_document(username, *, caption="Bài đăng", likes=None, comment_count=0, image=None):
@@ -3142,6 +3304,9 @@ class FeedTests(unittest.IsolatedAsyncioTestCase):
             patch.object(main, "feed_post_collection", self.posts),
             patch.object(main, "feed_comment_collection", self.comments),
             patch.object(main, "user_collection", self.users),
+            patch.object(main, "friend_request_collection", FakeCollection2()),
+            patch.object(main, "follow_collection", FakeCollection2()),
+            patch.object(main, "schedule_push", _close_coro),
             patch.object(main.manager, "broadcast_to_inboxes", self.broadcast),
         ]
         for item in self.patches:
@@ -3227,18 +3392,23 @@ class FeedTests(unittest.IsolatedAsyncioTestCase):
         self.posts.documents = [post]
         post_id = str(post["_id"])
         liked = await main.toggle_feed_like(post_id, "bob")
-        self.assertEqual(liked, {"status": "ok", "liked": True, "like_count": 1})
+        self.assertTrue(liked["liked"])
+        self.assertEqual(liked["like_count"], 1)
+        self.assertEqual(liked["my_reaction"], "love")
         # Thích lại cùng người thì bỏ thích, không đếm trùng.
         unliked = await main.toggle_feed_like(post_id, "bob")
-        self.assertEqual(unliked, {"status": "ok", "liked": False, "like_count": 0})
+        self.assertFalse(unliked["liked"])
+        self.assertEqual(unliked["like_count"], 0)
+        self.assertIsNone(unliked["my_reaction"])
         await main.toggle_feed_like(post_id, "bob")
         await main.toggle_feed_like(post_id, "carol")
         listed = await main.list_feed("bob", limit=10, cursor="")
         self.assertEqual(listed["posts"][0]["like_count"], 2)
         self.assertTrue(listed["posts"][0]["liked_by_me"])
         event = self.broadcast.await_args.args[0]
-        self.assertEqual(event["type"], "feed_post_liked")
+        self.assertEqual(event["type"], "feed_post_reaction")
         self.assertEqual(event["like_count"], 2)
+        self.assertEqual(event["reaction_counts"], {"love": 2})
 
     async def test_comment_create_list_and_count(self):
         post = _feed_post_document("alice")
@@ -3303,12 +3473,501 @@ class FeedTests(unittest.IsolatedAsyncioTestCase):
             await main.toggle_feed_like(post_id, "bob")
         self.assertEqual(error.exception.status_code, 404)
 
+    async def test_reaction_set_change_remove_and_counts(self):
+        post = _feed_post_document("alice")
+        self.posts.documents = [post]
+        post_id = str(post["_id"])
+        result = await main.react_to_feed_post(
+            post_id, main.ReactionSchema(reaction="haha"), "bob"
+        )
+        self.assertEqual(result["my_reaction"], "haha")
+        self.assertEqual(result["reaction_counts"], {"haha": 1})
+        # Đổi sang love: vẫn một người một cảm xúc.
+        result = await main.react_to_feed_post(
+            post_id, main.ReactionSchema(reaction="love"), "bob"
+        )
+        self.assertEqual(result["my_reaction"], "love")
+        self.assertEqual(result["reaction_count"], 1)
+        self.assertEqual(result["reaction_counts"], {"love": 1})
+        await main.react_to_feed_post(post_id, main.ReactionSchema(reaction="wow"), "carol")
+        listed = await main.list_feed("bob", limit=10, cursor="")
+        self.assertEqual(listed["posts"][0]["reaction_count"], 2)
+        self.assertEqual(listed["posts"][0]["my_reaction"], "love")
+        self.assertEqual(set(listed["posts"][0]["reactions_top"]), {"love", "wow"})
+        detail = await main.list_feed_reactions(post_id, "alice")
+        self.assertEqual(
+            {(item["username"], item["reaction"]) for item in detail["reactions"]},
+            {("bob", "love"), ("carol", "wow")},
+        )
+        # Bấm lại cùng loại thì bỏ.
+        result = await main.react_to_feed_post(
+            post_id, main.ReactionSchema(reaction="love"), "bob"
+        )
+        self.assertIsNone(result["my_reaction"])
+        self.assertEqual(result["reaction_count"], 1)
+        with self.assertRaises(Exception):
+            main.ReactionSchema(reaction="khong-hop-le")
+
+    async def test_legacy_likes_count_as_love(self):
+        post = _feed_post_document("alice", likes=["bob", "carol"])
+        self.posts.documents = [post]
+        post_id = str(post["_id"])
+        listed = await main.list_feed("bob", limit=10, cursor="")
+        self.assertEqual(listed["posts"][0]["reaction_count"], 2)
+        self.assertEqual(listed["posts"][0]["reaction_counts"], {"love": 2})
+        self.assertEqual(listed["posts"][0]["my_reaction"], "love")
+        # Bob đổi cảm xúc: like cũ của Bob không đếm trùng, Carol giữ love.
+        result = await main.react_to_feed_post(
+            post_id, main.ReactionSchema(reaction="angry"), "bob"
+        )
+        self.assertEqual(result["reaction_count"], 2)
+        self.assertEqual(result["reaction_counts"], {"love": 1, "angry": 1})
+
     async def test_text_post_has_no_image(self):
         post = _feed_post_document("alice")
         self.posts.documents = [post]
         with self.assertRaises(HTTPException) as error:
             await main.get_feed_post_image(str(post["_id"]), "bob")
         self.assertEqual(error.exception.status_code, 404)
+
+
+
+class FakeCollection2(FakeStoryCollection):
+    """FakeStoryCollection + deleted_count/distinct/$setOnInsert cho tính năng mới."""
+
+    async def delete_one(self, query):
+        before = len(self.documents)
+        await super().delete_one(query)
+        class Result:
+            deleted_count = before - len(self.documents)
+        return Result()
+
+    async def delete_many(self, query):
+        before = len(self.documents)
+        await super().delete_many(query)
+        class Result:
+            deleted_count = before - len(self.documents)
+        return Result()
+
+    async def distinct(self, field, filter=None):
+        values = []
+        for doc in self.documents:
+            if filter and not _story_query_matches(doc, filter):
+                continue
+            value = doc.get(field)
+            if value is not None and value not in values:
+                values.append(value)
+        return values
+
+    async def update_one(self, query, update, upsert=False):
+        for document in self.documents:
+            if _story_query_matches(document, query):
+                return await super().update_one(query, update, upsert=False)
+        if upsert:
+            document = {
+                key: value for key, value in query.items()
+                if not isinstance(value, dict)
+            }
+            document.update(update.get("$setOnInsert", {}))
+            document.update(update.get("$set", {}))
+            self.documents.append(document)
+            class Result:
+                modified_count = 1
+                matched_count = 0
+            return Result()
+        return await super().update_one(query, update, upsert=False)
+
+
+def _close_coro(coro):
+    coro.close()
+
+
+class PushTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.subs = FakeCollection2()
+        self.config = FakeCollection2()
+        self.users = FakeCollection2([
+            {"username": "alice", "display_name": "Alice"},
+            {"username": "bob", "display_name": "Bob"},
+        ])
+        main._vapid_cache.clear()
+        self.patches = [
+            patch.object(main, "push_subscription_collection", self.subs),
+            patch.object(main, "push_config_collection", self.config),
+            patch.object(main, "user_collection", self.users),
+            patch.object(main, "VAPID_PRIVATE_KEY", ""),
+            patch.object(main, "VAPID_PUBLIC_KEY", ""),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self.patches:
+            item.stop()
+        main._vapid_cache.clear()
+
+    def _subscription(self, endpoint="https://push.example.com/sub/1"):
+        return main.PushSubscriptionSchema(
+            endpoint=endpoint,
+            keys={"auth": "auth-key-123", "p256dh": "p256dh-key-1234567890"},
+        )
+
+    async def test_vapid_generated_once_stored_and_private_not_exposed(self):
+        first = await main.get_push_public_key("alice")
+        second = await main.get_push_public_key("bob")
+        self.assertEqual(first["public_key"], second["public_key"])
+        self.assertEqual(len(main._b64url_decode(first["public_key"])), 65)
+        self.assertNotIn("private", str(first).lower())
+        self.assertEqual(len(self.config.documents), 1)
+        # Khóa riêng đã lưu nhưng không nằm trong phản hồi API.
+        self.assertIn("private_pem", self.config.documents[0])
+        self.assertNotIn(self.config.documents[0]["private_pem"], str(first))
+
+    async def test_vapid_from_env_private_key(self):
+        public_key, private_pem = main._generate_vapid_keys()
+        main._vapid_cache.clear()
+        with patch.object(main, "VAPID_PRIVATE_KEY", private_pem):
+            result = await main.get_push_public_key("alice")
+        self.assertEqual(result["public_key"], public_key)
+
+    async def test_subscribe_dedupe_moves_account_and_unsubscribe(self):
+        await main.register_push_subscription(self._subscription(), "alice")
+        await main.register_push_subscription(self._subscription(), "alice")
+        self.assertEqual(len(self.subs.documents), 1)
+        # Cùng trình duyệt đổi tài khoản: endpoint chuyển sang bob.
+        await main.register_push_subscription(self._subscription(), "bob")
+        self.assertEqual(len(self.subs.documents), 1)
+        self.assertEqual(self.subs.documents[0]["username"], "bob")
+        await main.unregister_push_subscription(
+            main.PushUnsubscribeSchema(endpoint="https://push.example.com/sub/1"), "bob"
+        )
+        self.assertEqual(len(self.subs.documents), 0)
+
+    def test_subscription_endpoint_must_be_public_https(self):
+        for endpoint in ("http://push.example.com/x", "https://localhost/x"):
+            with self.assertRaises(Exception):
+                self._subscription(endpoint)
+
+    async def test_send_push_success_and_expired_cleanup(self):
+        await main.register_push_subscription(self._subscription(), "bob")
+        with patch.object(main, "_send_web_push_sync", return_value=201) as sender:
+            sent = await main.send_push_to_user("bob", "Alice", "Xin chào")
+        self.assertEqual(sent, 1)
+        payload = json.loads(sender.call_args[0][1])
+        self.assertEqual(payload["body"], "Xin chào")
+        with patch.object(main, "_send_web_push_sync", return_value=410):
+            sent = await main.send_push_to_user("bob", "Alice", "Xin chào")
+        self.assertEqual(sent, 0)
+        self.assertEqual(len(self.subs.documents), 0)  # subscription hỏng đã dọn
+
+    async def test_message_push_skips_sender_and_viewer(self):
+        await main.register_push_subscription(self._subscription(), "bob")
+        room = main.private_room_id("alice", "bob")
+        with patch.object(main, "_send_web_push_sync", return_value=201) as sender, \
+             patch.object(main.manager, "is_user_in_room", new=AsyncMock(return_value=False)):
+            await main.push_new_chat_message(room, "alice", "Giá vàng sao rồi?")
+        self.assertEqual(sender.call_count, 1)
+        self.assertEqual(self.subs.documents[0]["username"], "bob")
+        # Bob đang mở đúng cuộc trò chuyện: không báo trùng.
+        with patch.object(main, "_send_web_push_sync", return_value=201) as sender, \
+             patch.object(main.manager, "is_user_in_room", new=AsyncMock(return_value=True)):
+            await main.push_new_chat_message(room, "alice", "Tin nữa")
+        sender.assert_not_called()
+
+    async def test_call_push_high_priority_short_ttl(self):
+        await main.register_push_subscription(self._subscription(), "bob")
+        room = main.private_room_id("alice", "bob")
+        with patch.object(main, "_send_web_push_sync", return_value=201) as sender:
+            await main.push_call_invite(room, "alice", {"bob", "alice"})
+        self.assertEqual(sender.call_count, 1)  # không gửi cho người gọi
+        args, kwargs = sender.call_args
+        self.assertEqual(args[4], "high")
+        self.assertEqual(args[5], main.PUSH_CALL_TTL_SECONDS)
+        self.assertIn("Alice", json.loads(args[1])["body"])
+
+
+class FriendFollowTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.users = FakeCollection2([
+            {"username": "alice", "display_name": "Alice", "avatar_url": "", "bio": ""},
+            {"username": "bob", "display_name": "Bob", "avatar_url": "", "bio": ""},
+            {"username": "carol", "display_name": "Carol", "avatar_url": "", "bio": ""},
+            {"username": "goldbot", "display_name": "Bot", "avatar_url": "", "bio": ""},
+        ])
+        self.requests = FakeCollection2()
+        self.follows = FakeCollection2()
+        self.posts = FakeCollection2()
+        self.stories = FakeCollection2()
+        self.patches = [
+            patch.object(main, "user_collection", self.users),
+            patch.object(main, "friend_request_collection", self.requests),
+            patch.object(main, "follow_collection", self.follows),
+            patch.object(main, "feed_post_collection", self.posts),
+            patch.object(main, "story_collection", self.stories),
+            patch.object(main, "schedule_push", _close_coro),
+            patch.object(main.manager, "send_to_user_anywhere", new=AsyncMock(return_value=True)),
+            patch.object(main.manager, "broadcast_to_inboxes", new=AsyncMock()),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self.patches:
+            item.stop()
+
+    async def test_friend_request_lifecycle(self):
+        result = await main.send_friend_request_by_username(
+            main.FriendTargetSchema(username="bob"), "alice"
+        )
+        self.assertEqual(result["relationship"]["friend_status"], "outgoing")
+        self.assertEqual(
+            (await main.relationship_status("bob", "alice"))["friend_status"], "incoming"
+        )
+        with self.assertRaises(HTTPException) as error:  # trùng
+            await main.send_friend_request_by_username(
+                main.FriendTargetSchema(username="bob"), "alice"
+            )
+        self.assertEqual(error.exception.status_code, 409)
+        with self.assertRaises(HTTPException):  # tự kết bạn
+            await main.send_friend_request_by_username(
+                main.FriendTargetSchema(username="alice"), "alice"
+            )
+        # Hủy lời mời đã gửi rồi gửi lại, bob chấp nhận.
+        await main.cancel_friend_request("bob", "alice")
+        self.assertEqual(
+            (await main.relationship_status("alice", "bob"))["friend_status"], "none"
+        )
+        await main.send_friend_request_by_username(
+            main.FriendTargetSchema(username="bob"), "alice"
+        )
+        request_id = str(self.requests.documents[0]["_id"])
+        await main.accept_friend_request(request_id, "bob")
+        self.assertEqual(
+            (await main.relationship_status("alice", "bob"))["friend_status"], "friends"
+        )
+        await main.unfriend("bob", "alice")
+        self.assertEqual(
+            (await main.relationship_status("alice", "bob"))["friend_status"], "none"
+        )
+
+    async def test_follow_unfollow_and_counts(self):
+        result = await main.follow_user("bob", "alice")
+        self.assertTrue(result["relationship"]["following"])
+        await main.follow_user("bob", "alice")  # trùng không nhân đôi
+        self.assertEqual(len(self.follows.documents), 1)
+        self.assertTrue(
+            (await main.relationship_status("bob", "alice"))["followed_by"]
+        )
+        await main.unfollow_user("bob", "alice")
+        self.assertEqual(len(self.follows.documents), 0)
+
+    async def test_suggestions_exclude_related_and_prioritize_active(self):
+        import datetime
+        self.posts.documents = [{"username": "carol"}]
+        self.stories.documents = [{
+            "username": "bob",
+            "expires_at": datetime.datetime.now(datetime.timezone.utc)
+            + datetime.timedelta(hours=2),
+        }]
+        suggestions = await main.friend_suggestions("alice")
+        names = [item["username"] for item in suggestions]
+        self.assertEqual(names, ["bob", "carol"])  # story hoạt động lên trước, bỏ bot/mình
+        await main.send_friend_request_by_username(
+            main.FriendTargetSchema(username="bob"), "alice"
+        )
+        names = [item["username"] for item in await main.friend_suggestions("alice")]
+        self.assertEqual(names, ["carol"])
+
+    async def test_feed_prioritizes_friends_and_following(self):
+        from bson import ObjectId
+        older_friend = {"_id": ObjectId(), "username": "bob", "caption": "bạn",
+                        "content_type": "", "reactions": [], "likes": [],
+                        "comment_count": 0}
+        newer_stranger = {"_id": ObjectId(), "username": "carol", "caption": "lạ",
+                          "content_type": "", "reactions": [], "likes": [],
+                          "comment_count": 0}
+        self.posts.documents = [newer_stranger, older_friend]
+        self.requests.documents = [{
+            "_id": ObjectId(), "sender": "alice", "recipient": "bob",
+            "status": "accepted",
+        }]
+        with patch.object(main, "_feed_profiles", new=AsyncMock(return_value={})):
+            listed = await main.list_feed("alice", limit=10)
+        self.assertEqual(
+            [post["username"] for post in listed["posts"]], ["bob", "carol"]
+        )
+
+
+MP4_BYTES = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128
+
+
+class FeedVideoTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.posts = FakeCollection2()
+        self.users = FakeCollection2([{"username": "alice", "avatar_url": ""}])
+        self.patches = [
+            patch.object(main, "feed_post_collection", self.posts),
+            patch.object(main, "user_collection", self.users),
+            patch.object(main.manager, "broadcast_to_inboxes", new=AsyncMock()),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self.patches:
+            item.stop()
+
+    async def test_create_video_post_with_poster_and_range_playback(self):
+        result = await main.create_feed_post(
+            "alice", "Video vàng hôm nay",
+            FakeUpload(MP4_BYTES, "video/mp4"),
+            FakeUpload(JPEG_BYTES, "image/jpeg"),
+            12.5,
+        )
+        post = result["post"]
+        self.assertTrue(post["has_video"])
+        self.assertFalse(post["has_image"])
+        self.assertTrue(post["poster_url"].endswith("/poster"))
+        self.assertEqual(post["video_duration"], 12.5)
+
+        class FakeRequest:
+            headers = {"range": "bytes=4-9"}
+        response = await main.get_feed_post_video(post["id"], FakeRequest(), "alice")
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response.body, MP4_BYTES[4:10])
+        self.assertIn("bytes 4-9/", response.headers["content-range"])
+
+        poster = await main.get_feed_post_poster(post["id"], "alice")
+        self.assertEqual(poster.body, JPEG_BYTES)
+
+    def test_feed_post_route_points_to_create_feed_post(self):
+        routes = [
+            route for route in main.app.routes
+            if getattr(route, "path", "") == "/api/feed"
+            and "POST" in (getattr(route, "methods", None) or set())
+        ]
+        self.assertEqual(len(routes), 1)
+        self.assertIs(routes[0].endpoint, main.create_feed_post)
+
+    async def test_video_limits_and_signature(self):
+        with self.assertRaises(HTTPException) as error:  # quá dài
+            await main.create_feed_post(
+                "alice", "", FakeUpload(MP4_BYTES, "video/mp4"), None, 120,
+            )
+        self.assertEqual(error.exception.status_code, 400)
+        with patch.object(main, "MAX_FEED_VIDEO_BYTES", 32):
+            with self.assertRaises(HTTPException) as error:  # quá nặng
+                await main.create_feed_post(
+                    "alice", "", FakeUpload(MP4_BYTES, "video/mp4"), None, 5,
+                )
+            self.assertEqual(error.exception.status_code, 413)
+        with self.assertRaises(HTTPException) as error:  # giả mạo video
+            await main.create_feed_post(
+                "alice", "", FakeUpload(b"not a video at all....", "video/mp4"), None, 5,
+            )
+        self.assertEqual(error.exception.status_code, 400)
+        self.assertEqual(len(self.posts.documents), 0)
+
+
+class GoldAlertTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.alerts = FakeCollection2()
+        self.messages = FakeCollection2()
+        self.push = AsyncMock(return_value=1)
+        self.patches = [
+            patch.object(main, "gold_alert_collection", self.alerts),
+            patch.object(main, "message_collection", self.messages),
+            patch.object(main, "send_push_to_user", self.push),
+            patch.object(main, "ensure_gold_bot_account", new=AsyncMock()),
+            patch.object(main.manager, "broadcast_to_room", new=AsyncMock()),
+            patch.object(main.manager, "send_to_user_anywhere", new=AsyncMock(return_value=True)),
+            patch.object(main.manager, "is_user_in_room", new=AsyncMock(return_value=False)),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self):
+        for item in self.patches:
+            item.stop()
+
+    async def _create(self, direction="above", target=3000, repeat=False):
+        result = await main.create_gold_alert(
+            main.GoldAlertSchema(direction=direction, target_price=target, repeat=repeat),
+            "alice",
+        )
+        return result["alert"]
+
+    async def test_alert_crud_and_toggle(self):
+        alert = await self._create()
+        listed = await main.list_gold_alerts("alice")
+        self.assertEqual(len(listed["alerts"]), 1)
+        toggled = await main.toggle_gold_alert(alert["id"], "alice")
+        self.assertFalse(toggled["alert"]["active"])
+        with self.assertRaises(HTTPException):  # người khác không xóa được
+            await main.delete_gold_alert(alert["id"], "bob")
+        await main.delete_gold_alert(alert["id"], "alice")
+        self.assertEqual(len(self.alerts.documents), 0)
+
+    async def test_one_time_alert_triggers_once_with_bot_message_and_push(self):
+        await self._create(target=3000)
+        ticker = {"available": True, "price": 3100.5}
+        self.assertEqual(await main.check_personal_gold_alerts(ticker), 1)
+        self.assertEqual(len(self.messages.documents), 1)
+        message = self.messages.documents[0]
+        self.assertEqual(message["sender"], "goldbot")
+        self.assertEqual(message["room"], main.private_room_id("goldbot", "alice"))
+        self.assertIn("3,000.00", message["content"])
+        self.push.assert_awaited()
+        # Chạm lại vẫn giá cao: cảnh báo một lần đã tắt, không báo trùng.
+        self.assertEqual(await main.check_personal_gold_alerts(ticker), 0)
+        self.assertEqual(len(self.messages.documents), 1)
+
+    async def test_repeat_alert_rearms_after_crossing_back(self):
+        await self._create(direction="below", target=2900, repeat=True)
+        self.assertEqual(
+            await main.check_personal_gold_alerts({"available": True, "price": 2850}), 1
+        )
+        self.assertEqual(
+            await main.check_personal_gold_alerts({"available": True, "price": 2840}), 0
+        )
+        self.assertEqual(
+            await main.check_personal_gold_alerts({"available": True, "price": 2950}), 0
+        )
+        self.assertEqual(
+            await main.check_personal_gold_alerts({"available": True, "price": 2880}), 1
+        )
+        self.assertEqual(len(self.messages.documents), 2)
+
+
+class AppIconTests(unittest.IsolatedAsyncioTestCase):
+    """Icon PWA nhúng base64 trong app_icons.py, backend phục vụ PNG thật
+    tại đúng URL manifest/service worker tham chiếu (không cần file vật lý)."""
+
+    async def test_icon_endpoints_return_png_with_declared_size(self):
+        import struct
+
+        for size, handler in (
+            (192, main.get_app_icon_192),
+            (512, main.get_app_icon_512),
+        ):
+            response = await handler()
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.media_type, "image/png")
+            self.assertTrue(response.body.startswith(b"\x89PNG\r\n\x1a\n"))
+            width, height = struct.unpack(">II", response.body[16:24])
+            self.assertEqual((width, height), (size, size))
+
+    def test_icon_routes_registered_before_static_mount(self):
+        paths = [getattr(route, "path", "") for route in main.app.routes]
+        mount_index = next(
+            index
+            for index, route in enumerate(main.app.routes)
+            if getattr(route, "name", "") == "frontend"
+        )
+        self.assertIn("/icon-192.png", paths)
+        self.assertIn("/icon-512.png", paths)
+        self.assertLess(paths.index("/icon-192.png"), mount_index)
+        self.assertLess(paths.index("/icon-512.png"), mount_index)
 
 
 if __name__ == "__main__":

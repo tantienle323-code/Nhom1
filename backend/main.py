@@ -32,6 +32,7 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from starlette.websockets import WebSocketDisconnected
 
+from app_icons import ICON_192_PNG_BASE64, ICON_512_PNG_BASE64
 from database import (
     database,
     chat_state_collection,
@@ -118,6 +119,43 @@ MAX_FEED_POSTS_PER_DAY = 30  # cửa sổ trượt 24 giờ, chống spam
 MAX_FEED_COMMENTS_PER_HOUR = 60
 FEED_PAGE_SIZE_DEFAULT = 10
 FEED_PAGE_SIZE_MAX = 30
+# Bộ biểu tượng cảm xúc kiểu Facebook cho bảng tin + story.
+REACTION_TYPES = ("like", "love", "care", "haha", "wow", "sad", "angry")
+# Ảnh bìa/avatar trang cá nhân lưu binary MongoDB như story/feed.
+profile_media_collection = database["profile_media"]
+MAX_PROFILE_IMAGE_BYTES = 1536 * 1024
+# Video ngắn kiểu TikTok trong bảng tin: binary MongoDB như ảnh.
+# Atlas M0 chỉ 512 MB nên giới hạn chặt: tối đa 8 MB + 60 giây/video,
+# client quay ở độ phân giải/bitrate thấp và tự kiểm tra trước khi gửi.
+MAX_FEED_VIDEO_BYTES = 8 * 1024 * 1024
+MAX_FEED_VIDEO_SECONDS = 60
+FEED_VIDEO_TYPES = {
+    "video/mp4": lambda data: len(data) >= 8 and data[4:8] == b"ftyp",
+    "video/webm": lambda data: data.startswith(b"\x1a\x45\xdf\xa3"),
+    "video/quicktime": lambda data: len(data) >= 8 and data[4:8] == b"ftyp",
+}
+REACTION_EMOJI = {
+    "like": "👍", "love": "❤️", "care": "🥰", "haha": "😆",
+    "wow": "😮", "sad": "😢", "angry": "😡",
+}
+# Thông báo đẩy Web Push (VAPID): khóa ưu tiên biến môi trường
+# VAPID_PUBLIC_KEY/VAPID_PRIVATE_KEY/VAPID_SUBJECT; chưa cấu hình thì
+# tự sinh một lần và lưu MongoDB để Railway không cần cấu hình thêm.
+# Khóa riêng KHÔNG bao giờ trả ra API hay ghi log.
+push_subscription_collection = database["push_subscriptions"]
+push_config_collection = database["push_config"]
+VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip()
+VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "").strip()
+VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", "").strip() or "mailto:admin@karatchat.app"
+PUSH_TTL_SECONDS = 24 * 60 * 60
+PUSH_CALL_TTL_SECONDS = 60
+MAX_PUSH_SUBSCRIPTIONS_PER_USER = 10
+# Theo dõi người dùng (một chiều, khác kết bạn hai chiều).
+follow_collection = database["follows"]
+# Cảnh báo giá vàng cá nhân: mốc GC=F (USD/oz), bot nhắn riêng + push.
+gold_alert_collection = database["gold_alerts"]
+MAX_GOLD_ALERTS_PER_USER = 20
+GOLD_ALERT_DIRECTIONS = {"above", "below"}
 FEED_COMMENTS_PAGE_SIZE_DEFAULT = 50
 FEED_COMMENTS_PAGE_SIZE_MAX = 100
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "chat-app"
@@ -163,6 +201,21 @@ async def lifespan(_: FastAPI):
         await feed_post_collection.create_index([("username", 1), ("created_at", -1)])
         await feed_comment_collection.create_index([("post_id", 1), ("created_at", 1)])
         await feed_comment_collection.create_index([("username", 1), ("created_at", -1)])
+        await profile_media_collection.create_index(
+            [("username", 1), ("kind", 1)], unique=True
+        )
+        await push_subscription_collection.create_index(
+            [("username", 1), ("endpoint", 1)], unique=True
+        )
+        await push_subscription_collection.create_index("endpoint")
+        await follow_collection.create_index(
+            [("follower", 1), ("followee", 1)], unique=True
+        )
+        await follow_collection.create_index("followee")
+        await gold_alert_collection.create_index(
+            [("username", 1), ("created_at", -1)]
+        )
+        await gold_alert_collection.create_index([("active", 1), ("symbol", 1)])
         if ADMIN_USERNAME:
             admin = await user_collection.find_one({"username": ADMIN_USERNAME})
             if not admin:
@@ -367,9 +420,10 @@ class RegisterSchema(AuthSchema):
 
 
 class UpdateProfileSchema(BaseModel):
+    display_name: str | None = Field(default=None, max_length=60)
     bio: str = Field(default="", max_length=160)
     avatar_url: str = Field(default="", max_length=2048)
-    phone: str = Field(default="", max_length=24)
+    phone: str | None = Field(default=None, max_length=24)
 
     @field_validator("avatar_url")
     @classmethod
@@ -379,6 +433,8 @@ class UpdateProfileSchema(BaseModel):
             r"/uploads/[a-f0-9]{32}\.(?:jpe?g|png|gif|webp)",
             value,
             flags=re.IGNORECASE,
+        ) or re.fullmatch(
+            r"/api/profile/[A-Za-z0-9_.-]{3,30}/avatar(?:\?v=\d+)?", value
         )
         if value and not value.startswith(("https://", "http://")) and not uploaded_image:
             raise ValueError("Ảnh đại diện phải dùng địa chỉ HTTP hoặc HTTPS.")
@@ -386,7 +442,9 @@ class UpdateProfileSchema(BaseModel):
 
     @field_validator("phone")
     @classmethod
-    def validate_phone(cls, value: str) -> str:
+    def validate_phone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return normalize_phone_number(value) if value.strip() else ""
 
 
@@ -399,6 +457,73 @@ class FeedCommentSchema(BaseModel):
         value = value.strip()
         if not value:
             raise ValueError("Bình luận không được để trống.")
+        return value
+
+
+class ReactionSchema(BaseModel):
+    reaction: str = Field(min_length=1, max_length=16)
+
+    @field_validator("reaction")
+    @classmethod
+    def validate_reaction(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in REACTION_TYPES:
+            raise ValueError("Biểu tượng cảm xúc không hợp lệ.")
+        return value
+
+
+class PushSubscriptionKeysSchema(BaseModel):
+    auth: str = Field(min_length=8, max_length=256)
+    p256dh: str = Field(min_length=20, max_length=256)
+
+
+class PushSubscriptionSchema(BaseModel):
+    endpoint: str = Field(min_length=12, max_length=2048)
+    keys: PushSubscriptionKeysSchema
+
+    @field_validator("endpoint")
+    @classmethod
+    def validate_endpoint(cls, value: str) -> str:
+        value = value.strip()
+        parsed = urllib.parse.urlparse(value)
+        # Push service luôn là HTTPS công khai; chặn endpoint nội bộ
+        # để máy chủ không bị lợi dụng gọi vào mạng trong (SSRF).
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError("Địa chỉ đăng ký thông báo không hợp lệ.")
+        host = parsed.hostname.lower()
+        if host in {"localhost"} or host.endswith(".local") or host.endswith(".internal"):
+            raise ValueError("Địa chỉ đăng ký thông báo không hợp lệ.")
+        return value
+
+
+class PushUnsubscribeSchema(BaseModel):
+    endpoint: str = Field(min_length=12, max_length=2048)
+
+
+class FriendTargetSchema(BaseModel):
+    username: str = Field(min_length=3, max_length=30, pattern=r"^[A-Za-z0-9_.-]+$")
+
+
+class GoldAlertSchema(BaseModel):
+    symbol: str = Field(default="GC=F", max_length=16)
+    direction: str = Field(min_length=4, max_length=8)
+    target_price: float = Field(gt=0, le=1_000_000)
+    repeat: bool = False
+
+    @field_validator("symbol")
+    @classmethod
+    def validate_symbol(cls, value: str) -> str:
+        value = value.strip().upper()
+        if value not in {"GC=F", "XAUUSD"}:
+            raise ValueError("Hiện chỉ hỗ trợ cảnh báo giá vàng thế giới (GC=F).")
+        return "GC=F"
+
+    @field_validator("direction")
+    @classmethod
+    def validate_direction(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in GOLD_ALERT_DIRECTIONS:
+            raise ValueError("Điều kiện cảnh báo phải là chạm lên (above) hoặc chạm xuống (below).")
         return value
 
 
@@ -1762,6 +1887,7 @@ async def run_gold_bot_checks(now_vn: DateTime | None = None) -> None:
         return
     now_vn = now_vn or DateTime.now(VN_TIMEZONE)
     await check_gold_price_alert(ticker, now_vn)
+    await check_personal_gold_alerts(ticker)
     await maybe_post_morning_brief(ticker, now_vn)
 
 
@@ -1776,6 +1902,225 @@ async def gold_bot_automation_loop() -> None:
         except Exception:
             logger.exception("Gold bot automation check failed; will retry next cycle.")
         await asyncio.sleep(GOLD_BOT_ALERT_INTERVAL_SECONDS)
+
+
+
+# ============================================================
+# CẢNH BÁO GIÁ VÀNG CÁ NHÂN — đặt mốc GC=F, chạm là bot nhắn
+# riêng + báo đẩy. Một lần rồi tắt, hoặc lặp lại khi giá quay
+# qua mốc rồi chạm lại (chống báo trùng mỗi vòng kiểm tra).
+# ============================================================
+
+
+def present_gold_alert(alert: dict) -> dict:
+    created_at = alert.get("created_at")
+    triggered_at = alert.get("triggered_at")
+    return {
+        "id": str(alert.get("_id")),
+        "symbol": alert.get("symbol", "GC=F"),
+        "direction": alert.get("direction", "above"),
+        "target_price": alert.get("target_price"),
+        "repeat": bool(alert.get("repeat")),
+        "active": bool(alert.get("active")),
+        "created_at": created_at.isoformat() if isinstance(created_at, datetime.datetime) else "",
+        "triggered_at": triggered_at.isoformat() if isinstance(triggered_at, datetime.datetime) else "",
+        "last_price": alert.get("last_price"),
+    }
+
+
+@app.get("/api/gold/alerts")
+async def list_gold_alerts(username: Annotated[str, Depends(get_current_username)]):
+    try:
+        alerts = await gold_alert_collection.find(
+            {"username": username}
+        ).sort("created_at", -1).to_list(length=MAX_GOLD_ALERTS_PER_USER)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải cảnh báo giá vàng.") from exc
+    return {"alerts": [present_gold_alert(alert) for alert in alerts]}
+
+
+@app.post("/api/gold/alerts", status_code=201)
+async def create_gold_alert(
+    data: GoldAlertSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    try:
+        total = await gold_alert_collection.count_documents({"username": username})
+        if total >= MAX_GOLD_ALERTS_PER_USER:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Bạn đã có {MAX_GOLD_ALERTS_PER_USER} cảnh báo. Hãy xóa bớt trước nhé.",
+            )
+        document = {
+            "username": username,
+            "symbol": data.symbol,
+            "direction": data.direction,
+            "target_price": round(float(data.target_price), 2),
+            "repeat": bool(data.repeat),
+            "active": True,
+            "armed": True,
+            "created_at": datetime.datetime.now(datetime.timezone.utc),
+            "triggered_at": None,
+            "last_price": None,
+        }
+        result = await gold_alert_collection.insert_one(document)
+        document["_id"] = result.inserted_id
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tạo cảnh báo giá vàng.") from exc
+    return {"status": "ok", "alert": present_gold_alert(document)}
+
+
+@app.post("/api/gold/alerts/{alert_id}/toggle")
+async def toggle_gold_alert(
+    alert_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    if not ObjectId.is_valid(alert_id):
+        raise HTTPException(status_code=404, detail="Không tìm thấy cảnh báo.")
+    try:
+        alert = await gold_alert_collection.find_one(
+            {"_id": ObjectId(alert_id), "username": username}
+        )
+        if not alert:
+            raise HTTPException(status_code=404, detail="Không tìm thấy cảnh báo.")
+        new_active = not bool(alert.get("active"))
+        await gold_alert_collection.update_one(
+            {"_id": alert["_id"]},
+            {"$set": {"active": new_active, "armed": True}},
+        )
+        alert["active"] = new_active
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể cập nhật cảnh báo.") from exc
+    return {"status": "ok", "alert": present_gold_alert(alert)}
+
+
+@app.delete("/api/gold/alerts/{alert_id}")
+async def delete_gold_alert(
+    alert_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    if not ObjectId.is_valid(alert_id):
+        raise HTTPException(status_code=404, detail="Không tìm thấy cảnh báo.")
+    try:
+        result = await gold_alert_collection.delete_one(
+            {"_id": ObjectId(alert_id), "username": username}
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể xóa cảnh báo.") from exc
+    if not getattr(result, "deleted_count", 0):
+        raise HTTPException(status_code=404, detail="Không tìm thấy cảnh báo.")
+    return {"status": "ok"}
+
+
+async def _notify_gold_alert(alert: dict, price: float) -> None:
+    """Bot nhắn riêng vào cuộc trò chuyện với người dùng + báo đẩy."""
+    username = alert["username"]
+    direction_text = "chạm lên" if alert["direction"] == "above" else "chạm xuống"
+    content = (
+        f"🔔 Cảnh báo giá vàng: GC=F vừa {direction_text} mốc "
+        f"${alert['target_price']:,.2f} (giá hiện tại ${price:,.2f})."
+    )
+    await ensure_gold_bot_account()
+    room = private_room_id(GOLD_BOT_USERNAME, username)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    message = {
+        "type": "chat",
+        "room": room,
+        "sender": GOLD_BOT_USERNAME,
+        "content": content,
+        "is_bot": True,
+        "timestamp": now.astimezone(VN_TIMEZONE).strftime("%H:%M"),
+        "created_at": now,
+        "is_edited": False,
+        "is_deleted": False,
+        "is_pinned": False,
+        "delivered_to": [],
+        "read_by": {},
+        "reactions": {},
+    }
+    result = await message_collection.insert_one(message)
+    message["_id"] = str(result.inserted_id)
+    message["created_at"] = now.isoformat()
+    await manager.broadcast_to_room(room, message)
+    await manager.send_to_user_anywhere(username, {
+        "type": "gold_alert_triggered",
+        "alert_id": str(alert["_id"]),
+        "room": room,
+        "price": price,
+    })
+    if not await manager.is_user_in_room(room, username):
+        await send_push_to_user(
+            username, "🔔 Cảnh báo giá vàng", content,
+            url=f"/?open=chat&room={urllib.parse.quote(room)}",
+            tag=f"gold-alert-{alert['_id']}", kind="gold_alert",
+            urgency="high",
+        )
+
+
+async def check_personal_gold_alerts(ticker: dict) -> int:
+    """Kiểm tra cảnh báo cá nhân theo giá GC=F mới nhất. Trả số đã kích hoạt."""
+    if not ticker.get("available"):
+        return 0
+    price = float(ticker["price"])
+    try:
+        alerts = await gold_alert_collection.find(
+            {"active": True, "symbol": "GC=F"}
+        ).to_list(length=5000)
+    except PyMongoError:
+        logger.warning("Không tải được cảnh báo giá vàng cá nhân.", exc_info=True)
+        return 0
+    triggered = 0
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for alert in alerts:
+        target = float(alert.get("target_price") or 0)
+        if target <= 0:
+            continue
+        crossed = price >= target if alert.get("direction") == "above" else price <= target
+        if not crossed:
+            # Giá quay lại phía bên kia mốc: nạp lại cảnh báo lặp.
+            if alert.get("repeat") and not alert.get("armed", True):
+                try:
+                    await gold_alert_collection.update_one(
+                        {"_id": alert["_id"]}, {"$set": {"armed": True}}
+                    )
+                except PyMongoError:
+                    pass
+            continue
+        # Giành quyền kích hoạt nguyên tử để không báo trùng khi
+        # nhiều vòng kiểm tra/tiến trình chạy cùng lúc.
+        if alert.get("repeat"):
+            claim_query = {
+                "_id": alert["_id"], "active": True,
+                "$or": [{"armed": True}, {"armed": {"$exists": False}}],
+            }
+            claim_update = {"$set": {
+                "armed": False, "triggered_at": now, "last_price": price,
+            }}
+        else:
+            claim_query = {"_id": alert["_id"], "active": True}
+            claim_update = {"$set": {
+                "active": False, "armed": False,
+                "triggered_at": now, "last_price": price,
+            }}
+        try:
+            result = await gold_alert_collection.update_one(claim_query, claim_update)
+        except PyMongoError:
+            continue
+        if not getattr(result, "modified_count", 0):
+            continue
+        triggered += 1
+        try:
+            await _notify_gold_alert(alert, price)
+        except Exception:
+            logger.warning(
+                "Không gửi được cảnh báo giá vàng cho %s.",
+                alert.get("username"), exc_info=True,
+            )
+    return triggered
 
 
 @app.post("/api/bot/gold-signal")
@@ -2560,10 +2905,12 @@ async def update_profile(
         ):
             raise HTTPException(status_code=409, detail="Số điện thoại đã được tài khoản khác sử dụng.")
         profile_updates = {"bio": data.bio.strip(), "avatar_url": data.avatar_url}
+        if data.display_name is not None:
+            profile_updates["display_name"] = data.display_name.strip()
         update_document = {"$set": profile_updates}
         if data.phone:
             profile_updates["phone"] = data.phone
-        else:
+        elif data.phone == "":
             update_document["$unset"] = {"phone": ""}
         await user_collection.update_one(
             {"username": current_username},
@@ -2574,6 +2921,162 @@ async def update_profile(
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể cập nhật hồ sơ.") from exc
     return {"status": "ok", "message": "Cập nhật trang cá nhân thành công!"}
+
+
+
+async def _read_profile_image_upload(file) -> tuple[bytes, str]:
+    content_type = (getattr(file, "content_type", "") or "").split(";")[0].strip().lower()
+    signature_matches = STORY_IMAGE_SIGNATURES.get(content_type)
+    if not signature_matches:
+        await file.close()
+        raise HTTPException(status_code=400, detail="Chỉ nhận ảnh JPEG, PNG hoặc WebP.")
+    chunks, total = [], 0
+    try:
+        while chunk := await file.read(64 * 1024):
+            total += len(chunk)
+            if total > MAX_PROFILE_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Ảnh vượt quá giới hạn 1,5 MB. Hãy chọn ảnh nhỏ hơn.")
+            chunks.append(chunk)
+    finally:
+        await file.close()
+    image_data = b"".join(chunks)
+    if not image_data or not signature_matches(image_data[:16]):
+        raise HTTPException(status_code=400, detail="Nội dung tệp không phải ảnh hợp lệ.")
+    return image_data, content_type
+
+
+async def _save_profile_media(username: str, kind: str, file) -> str:
+    image_data, content_type = await _read_profile_image_upload(file)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        await profile_media_collection.update_one(
+            {"username": username, "kind": kind},
+            {"$set": {"image": image_data, "content_type": content_type, "updated_at": now}},
+            upsert=True,
+        )
+        url = f"/api/profile/{username}/{kind}?v={int(now.timestamp())}"
+        field = "avatar_url" if kind == "avatar" else "cover_url"
+        await user_collection.update_one({"username": username}, {"$set": {field: url}})
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể lưu ảnh.") from exc
+    return url
+
+
+@app.post("/api/profile/me/avatar")
+async def upload_my_avatar(
+    file: Annotated[UploadFile, File()],
+    username: Annotated[str, Depends(get_current_username)],
+):
+    url = await _save_profile_media(username, "avatar", file)
+    return {"status": "ok", "avatar_url": url}
+
+
+@app.post("/api/profile/me/cover")
+async def upload_my_cover(
+    file: Annotated[UploadFile, File()],
+    username: Annotated[str, Depends(get_current_username)],
+):
+    url = await _save_profile_media(username, "cover", file)
+    return {"status": "ok", "cover_url": url}
+
+
+@app.get("/api/profile/{username}/avatar")
+async def get_profile_avatar(username: str, current: Annotated[str, Depends(get_current_username)]):
+    return await _profile_media_response(username, "avatar")
+
+
+@app.get("/api/profile/{username}/cover")
+async def get_profile_cover(username: str, current: Annotated[str, Depends(get_current_username)]):
+    return await _profile_media_response(username, "cover")
+
+
+async def _profile_media_response(username: str, kind: str):
+    try:
+        media = await profile_media_collection.find_one({"username": username, "kind": kind})
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải ảnh.") from exc
+    if not media or not media.get("image"):
+        raise HTTPException(status_code=404, detail="Chưa có ảnh.")
+    return Response(
+        content=bytes(media["image"]),
+        media_type=media.get("content_type", "image/jpeg"),
+        headers={"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.get("/api/profile/{username}/page")
+async def get_profile_page(
+    username: str,
+    current_username: Annotated[str, Depends(get_current_username)],
+):
+    try:
+        user = await user_collection.find_one({"username": username}, {"password": 0, "phone": 0})
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải trang cá nhân.") from exc
+    if not user:
+        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        post_count = await feed_post_collection.count_documents({"username": username})
+        stories = await story_collection.find(
+            {"username": username, "expires_at": {"$gt": now}}, {"image": 0}
+        ).sort("created_at", 1).to_list(length=100)
+        friend_requests = await friend_request_collection.find(
+            {"status": "accepted", "$or": [{"sender": username}, {"recipient": username}]}
+        ).to_list(length=5000)
+        try:
+            follower_count = await follow_collection.count_documents({"followee": username})
+            following_count = await follow_collection.count_documents({"follower": username})
+        except Exception:
+            follower_count = following_count = 0
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải trang cá nhân.") from exc
+    created_at = user.get("created_at")
+    return {
+        "profile": {
+            "username": username,
+            "display_name": user.get("display_name") or username,
+            "bio": user.get("bio", ""),
+            "avatar_url": user.get("avatar_url", ""),
+            "cover_url": user.get("cover_url", ""),
+            "created_at": created_at.isoformat() if isinstance(created_at, datetime.datetime) else "",
+            "is_me": username == current_username,
+        },
+        "stats": {
+            "post_count": post_count,
+            "story_count": len(stories),
+            "friend_count": len(friend_requests),
+            "follower_count": follower_count,
+            "following_count": following_count,
+        },
+        "relationship": await relationship_status(current_username, username),
+        "stories": [present_story(story, current_username) for story in stories],
+    }
+
+
+@app.get("/api/profile/{username}/posts")
+async def list_profile_posts(
+    username: str,
+    current_username: Annotated[str, Depends(get_current_username)],
+    limit: Annotated[int, Query(ge=1, le=FEED_PAGE_SIZE_MAX)] = FEED_PAGE_SIZE_DEFAULT,
+    cursor: str = "",
+):
+    query: dict = {"username": username}
+    if cursor:
+        if not ObjectId.is_valid(cursor):
+            raise HTTPException(status_code=400, detail="Con trỏ phân trang không hợp lệ.")
+        query["_id"] = {"$lt": ObjectId(cursor)}
+    try:
+        posts = await feed_post_collection.find(query, {"image": 0, "video": 0, "poster": 0}).sort("_id", -1).to_list(length=limit + 1)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải bài đăng.") from exc
+    has_more = len(posts) > limit
+    posts = posts[:limit]
+    profiles = await _feed_profiles([username])
+    return {
+        "posts": [present_feed_post(post, current_username, profiles.get(username)) for post in posts],
+        "next_cursor": str(posts[-1]["_id"]) if has_more and posts else None,
+    }
 
 
 @app.get("/api/friends/search")
@@ -2659,6 +3162,11 @@ async def send_friend_request(
         raise HTTPException(status_code=409, detail="Lời mời kết bạn đã được gửi trước đó.") from exc
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể gửi lời mời kết bạn.") from exc
+    await _notify_social(
+        target["username"],
+        {"type": "friend_request_new", "username": username},
+        f"{username} đã gửi cho bạn lời mời kết bạn",
+    )
     return {"status": "ok", "username": target["username"]}
 
 
@@ -2730,6 +3238,17 @@ async def accept_friend_request(
         raise HTTPException(status_code=503, detail="Không thể chấp nhận lời mời.") from exc
     if not result.modified_count:
         raise HTTPException(status_code=404, detail="Lời mời không còn tồn tại.")
+    try:
+        accepted = await friend_request_collection.find_one({"_id": ObjectId(request_id)})
+    except PyMongoError:
+        accepted = None
+    if accepted and accepted.get("sender"):
+        my_name = await display_name_of(username)
+        await _notify_social(
+            accepted["sender"],
+            {"type": "friend_request_accepted", "username": username},
+            f"{my_name} đã chấp nhận lời mời kết bạn của bạn",
+        )
     return {"status": "ok"}
 
 
@@ -2751,6 +3270,274 @@ async def decline_friend_request(
     if not result.deleted_count:
         raise HTTPException(status_code=404, detail="Lời mời không còn tồn tại.")
     return {"status": "ok"}
+
+
+# ============================================================
+# KẾT BẠN + THEO DÕI — kết bạn hai chiều (friend_requests),
+# theo dõi một chiều (follows). Realtime qua inbox + báo đẩy.
+# ============================================================
+
+
+async def _friend_pair(username: str, other: str) -> dict | None:
+    try:
+        return await friend_request_collection.find_one({
+            "$or": [
+                {"sender": username, "recipient": other},
+                {"sender": other, "recipient": username},
+            ],
+        })
+    except Exception:
+        return None
+
+
+async def friend_usernames(username: str) -> set[str]:
+    try:
+        docs = await friend_request_collection.find({
+            "status": "accepted",
+            "$or": [{"sender": username}, {"recipient": username}],
+        }).to_list(length=5000)
+    except PyMongoError:
+        return set()
+    return {
+        doc["recipient"] if doc["sender"] == username else doc["sender"]
+        for doc in docs
+    }
+
+
+async def following_usernames(username: str) -> set[str]:
+    try:
+        docs = await follow_collection.find({"follower": username}).to_list(length=5000)
+    except Exception:
+        return set()
+    return {doc["followee"] for doc in docs if doc.get("followee")}
+
+
+async def relationship_status(me: str, other: str) -> dict:
+    """Trạng thái quan hệ để trang cá nhân hiện đúng nút bấm."""
+    if me == other:
+        return {"friend_status": "self", "request_id": None,
+                "following": False, "followed_by": False}
+    pair = await _friend_pair(me, other)
+    if pair and pair.get("status") == "accepted":
+        friend_status, request_id = "friends", str(pair.get("_id") or "") or None
+    elif pair and pair.get("sender") == me:
+        friend_status, request_id = "outgoing", str(pair.get("_id") or "") or None
+    elif pair:
+        friend_status, request_id = "incoming", str(pair.get("_id") or "") or None
+    else:
+        friend_status, request_id = "none", None
+    try:
+        following = await follow_collection.find_one(
+            {"follower": me, "followee": other}, {"_id": 1}
+        ) is not None
+        followed_by = await follow_collection.find_one(
+            {"follower": other, "followee": me}, {"_id": 1}
+        ) is not None
+    except Exception:
+        following = followed_by = False
+    return {"friend_status": friend_status, "request_id": request_id,
+            "following": following, "followed_by": followed_by}
+
+
+async def _notify_social(target: str, event: dict, push_body: str) -> None:
+    """Realtime qua inbox + báo đẩy cho sự kiện kết bạn/theo dõi."""
+    await manager.send_to_user_anywhere(target, event)
+    schedule_push(send_push_to_user(
+        target, "KaratChat", push_body,
+        url="/?open=friends", tag="social", kind="social",
+    ))
+
+
+async def _require_target_user(username: str, target: str) -> dict:
+    if target == username:
+        raise HTTPException(status_code=400, detail="Bạn không thể thao tác với chính mình.")
+    if target == GOLD_BOT_USERNAME:
+        raise HTTPException(status_code=400, detail="Không thể kết bạn/theo dõi Bot Giá Vàng.")
+    try:
+        user = await user_collection.find_one(
+            {"username": target},
+            {"username": 1, "display_name": 1, "avatar_url": 1, "bio": 1, "_id": 0},
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải tài khoản.") from exc
+    if not user:
+        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
+    return user
+
+
+@app.post("/api/friends/request", status_code=201)
+async def send_friend_request_by_username(
+    data: FriendTargetSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Gửi lời mời kết bạn theo tên tài khoản (từ trang cá nhân/gợi ý)."""
+    target = await _require_target_user(username, data.username)
+    existing = await _friend_pair(username, data.username)
+    if existing:
+        if existing.get("status") == "accepted":
+            raise HTTPException(status_code=409, detail="Hai bạn đã là bạn bè.")
+        if existing.get("recipient") == username:
+            raise HTTPException(
+                status_code=409,
+                detail="Người này đã gửi lời mời kết bạn cho bạn. Hãy chấp nhận nhé!",
+            )
+        raise HTTPException(status_code=409, detail="Bạn đã gửi lời mời kết bạn trước đó.")
+    try:
+        result = await friend_request_collection.insert_one({
+            "sender": username,
+            "recipient": data.username,
+            "status": "pending",
+            "created_at": datetime.datetime.now(datetime.timezone.utc),
+        })
+    except DuplicateKeyError as exc:
+        raise HTTPException(status_code=409, detail="Lời mời kết bạn đã được gửi trước đó.") from exc
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể gửi lời mời kết bạn.") from exc
+    my_name = await display_name_of(username)
+    await _notify_social(
+        data.username,
+        {"type": "friend_request_new", "username": username,
+         "request_id": str(result.inserted_id)},
+        f"{my_name} đã gửi cho bạn lời mời kết bạn",
+    )
+    return {"status": "ok", "username": data.username,
+            "relationship": await relationship_status(username, data.username)}
+
+
+@app.delete("/api/friends/request/{target_username}")
+async def cancel_friend_request(
+    target_username: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Hủy lời mời kết bạn mình đã gửi (chưa được chấp nhận)."""
+    try:
+        result = await friend_request_collection.delete_one({
+            "sender": username, "recipient": target_username, "status": "pending",
+        })
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể hủy lời mời.") from exc
+    if not getattr(result, "deleted_count", 0):
+        raise HTTPException(status_code=404, detail="Không có lời mời đang chờ để hủy.")
+    await manager.send_to_user_anywhere(
+        target_username, {"type": "friend_request_cancelled", "username": username}
+    )
+    return {"status": "ok",
+            "relationship": await relationship_status(username, target_username)}
+
+
+@app.delete("/api/friends/{target_username}")
+async def unfriend(
+    target_username: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Hủy kết bạn (quan hệ theo dõi, nếu có, giữ nguyên)."""
+    try:
+        result = await friend_request_collection.delete_one({
+            "status": "accepted",
+            "$or": [
+                {"sender": username, "recipient": target_username},
+                {"sender": target_username, "recipient": username},
+            ],
+        })
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể hủy kết bạn.") from exc
+    if not getattr(result, "deleted_count", 0):
+        raise HTTPException(status_code=404, detail="Hai bạn chưa phải là bạn bè.")
+    await manager.send_to_user_anywhere(
+        target_username, {"type": "friend_removed", "username": username}
+    )
+    return {"status": "ok",
+            "relationship": await relationship_status(username, target_username)}
+
+
+@app.post("/api/follow/{target_username}", status_code=201)
+async def follow_user(
+    target_username: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    await _require_target_user(username, target_username)
+    try:
+        await follow_collection.update_one(
+            {"follower": username, "followee": target_username},
+            {"$setOnInsert": {
+                "follower": username, "followee": target_username,
+                "created_at": datetime.datetime.now(datetime.timezone.utc),
+            }},
+            upsert=True,
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể theo dõi.") from exc
+    my_name = await display_name_of(username)
+    await _notify_social(
+        target_username,
+        {"type": "follow_new", "username": username},
+        f"{my_name} đã bắt đầu theo dõi bạn",
+    )
+    return {"status": "ok",
+            "relationship": await relationship_status(username, target_username)}
+
+
+@app.delete("/api/follow/{target_username}")
+async def unfollow_user(
+    target_username: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    try:
+        await follow_collection.delete_one(
+            {"follower": username, "followee": target_username}
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể bỏ theo dõi.") from exc
+    return {"status": "ok",
+            "relationship": await relationship_status(username, target_username)}
+
+
+@app.get("/api/friends/suggestions")
+async def friend_suggestions(
+    username: Annotated[str, Depends(get_current_username)],
+    limit: Annotated[int, Query(ge=1, le=30)] = 10,
+):
+    """Gợi ý kết bạn: người chưa kết bạn/chưa có lời mời, ưu tiên người
+    đang hoạt động (có bài đăng hoặc story) để cộng đồng sôi nổi hơn."""
+    try:
+        users = await user_collection.find(
+            {"username": {"$nin": [username, GOLD_BOT_USERNAME]}},
+            {"username": 1, "display_name": 1, "avatar_url": 1, "bio": 1, "_id": 0},
+        ).to_list(length=5000)
+        pairs = await friend_request_collection.find({
+            "$or": [{"sender": username}, {"recipient": username}],
+        }).to_list(length=5000)
+        active_posters = set(await feed_post_collection.distinct("username"))
+        now = datetime.datetime.now(datetime.timezone.utc)
+        active_story = set(await story_collection.distinct(
+            "username", {"expires_at": {"$gt": now}}
+        ))
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải gợi ý kết bạn.") from exc
+    related = {
+        doc["recipient"] if doc["sender"] == username else doc["sender"]
+        for doc in pairs
+    }
+    following = await following_usernames(username)
+    candidates = [user for user in users if user["username"] not in related]
+    candidates.sort(
+        key=lambda user: (
+            user["username"] not in active_story,
+            user["username"] not in active_posters,
+            user["username"],
+        )
+    )
+    return [
+        {
+            "username": user["username"],
+            "display_name": user.get("display_name") or user["username"],
+            "avatar_url": user.get("avatar_url", ""),
+            "bio": user.get("bio", ""),
+            "following": user["username"] in following,
+            "has_story": user["username"] in active_story,
+        }
+        for user in candidates[:limit]
+    ]
 
 
 @app.get("/api/admin/users")
@@ -2907,6 +3694,15 @@ class ConnectionManager:
     async def online_users(self, room: str) -> list[str]:
         async with self._lock:
             return list(self.rooms.get(room, {}))
+
+    async def is_user_in_room(self, room: str, username: str) -> bool:
+        """Người dùng có đang mở đúng phòng này không (để khỏi báo đẩy trùng)."""
+        async with self._lock:
+            return bool(self.rooms.get(room, {}).get(username))
+
+    async def is_user_online(self, username: str) -> bool:
+        async with self._lock:
+            return any(username in room_users for room_users in self.rooms.values())
 
     async def send_to_user_in_room(self, room: str, username: str, message_data: dict) -> bool:
         async with self._lock:
@@ -3115,6 +3911,374 @@ class WebRTCCallManager:
 
 
 call_manager = WebRTCCallManager()
+
+
+# ============================================================
+# THÔNG BÁO ĐẨY WEB PUSH — tin nhắn/cuộc gọi báo ngay cả khi
+# đóng tab. Chuẩn VAPID; khóa riêng không bao giờ ra API/log.
+# ============================================================
+
+_vapid_cache: dict = {}
+_vapid_lock = asyncio.Lock()
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(value: str) -> bytes:
+    value = value.strip()
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def _vapid_keys_from_private(private_key: str) -> tuple[str, str]:
+    """(khóa công khai base64url, PEM khóa riêng) từ PEM hoặc raw base64url."""
+    from cryptography.hazmat.primitives import serialization
+    from py_vapid import Vapid01
+
+    text = private_key.strip().replace("\\n", "\n")
+    if "BEGIN" in text:
+        vapid = Vapid01.from_pem(text.encode("utf-8"))
+    else:
+        raw = _b64url_decode(text)
+        if len(raw) != 32:
+            raise ValueError("VAPID_PRIVATE_KEY không hợp lệ.")
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        vapid = Vapid01(private_key=ec.derive_private_key(
+            int.from_bytes(raw, "big"), ec.SECP256R1()
+        ))
+    public_raw = vapid.public_key.public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+    return _b64url_encode(public_raw), vapid.private_pem().decode("utf-8")
+
+
+def _generate_vapid_keys() -> tuple[str, str]:
+    from py_vapid import Vapid01
+
+    vapid = Vapid01()
+    vapid.generate_keys()
+    return _vapid_keys_from_private(vapid.private_pem().decode("utf-8"))
+
+
+async def get_vapid_keys() -> tuple[str, str]:
+    """Khóa VAPID: env trước, chưa có thì sinh một lần lưu MongoDB.
+
+    Trả (public_key_base64url, private_pem). Nhiều tiến trình cùng sinh
+    thì insert _id cố định chỉ một thắng, bên thua đọc lại bản đã lưu —
+    mọi máy chủ dùng chung một cặp khóa để subscription không hỏng.
+    """
+    if _vapid_cache.get("public_key"):
+        return _vapid_cache["public_key"], _vapid_cache["private_pem"]
+    async with _vapid_lock:
+        if _vapid_cache.get("public_key"):
+            return _vapid_cache["public_key"], _vapid_cache["private_pem"]
+        if VAPID_PRIVATE_KEY:
+            public_key, private_pem = await asyncio.to_thread(
+                _vapid_keys_from_private, VAPID_PRIVATE_KEY
+            )
+            if VAPID_PUBLIC_KEY:
+                # Tôn trọng khóa công khai cấu hình sẵn nếu đúng định dạng.
+                try:
+                    if len(_b64url_decode(VAPID_PUBLIC_KEY)) == 65:
+                        public_key = VAPID_PUBLIC_KEY
+                except Exception:
+                    logger.warning("VAPID_PUBLIC_KEY không hợp lệ, dùng khóa suy từ khóa riêng.")
+        else:
+            stored = await push_config_collection.find_one({"_id": "vapid"})
+            if stored and stored.get("private_pem") and stored.get("public_key"):
+                public_key, private_pem = stored["public_key"], stored["private_pem"]
+            else:
+                public_key, private_pem = await asyncio.to_thread(_generate_vapid_keys)
+                try:
+                    await push_config_collection.insert_one({
+                        "_id": "vapid",
+                        "public_key": public_key,
+                        "private_pem": private_pem,
+                        "created_at": datetime.datetime.now(datetime.timezone.utc),
+                    })
+                except DuplicateKeyError:
+                    stored = await push_config_collection.find_one({"_id": "vapid"})
+                    if stored:
+                        public_key, private_pem = stored["public_key"], stored["private_pem"]
+        _vapid_cache["public_key"] = public_key
+        _vapid_cache["private_pem"] = private_pem
+        return public_key, private_pem
+
+
+def _send_web_push_sync(
+    subscription: dict,
+    payload_json: str,
+    private_pem: str,
+    subject: str,
+    urgency: str = "normal",
+    ttl: int = PUSH_TTL_SECONDS,
+) -> int:
+    """Gửi một push (đồng bộ, chạy threadpool). Trả HTTP status.
+
+    Tách riêng để test mock được mà không cần push service thật.
+    """
+    from pywebpush import WebPushException, webpush
+
+    try:
+        response = webpush(
+            subscription_info={
+                "endpoint": subscription["endpoint"],
+                "keys": {
+                    "auth": subscription["keys"]["auth"],
+                    "p256dh": subscription["keys"]["p256dh"],
+                },
+            },
+            data=payload_json,
+            vapid_private_key=private_pem,
+            vapid_claims={"sub": subject},
+            ttl=ttl,
+            headers={"Urgency": urgency},
+            timeout=10,
+        )
+        return int(getattr(response, "status_code", 201))
+    except WebPushException as exc:
+        status = int(getattr(getattr(exc, "response", None), "status_code", 0) or 0)
+        if status:
+            return status
+        raise
+
+
+async def send_push_to_user(
+    username: str,
+    title: str,
+    body: str,
+    *,
+    url: str = "/",
+    tag: str = "karatchat",
+    kind: str = "message",
+    urgency: str = "normal",
+    ttl: int = PUSH_TTL_SECONDS,
+) -> int:
+    """Đẩy thông báo tới mọi thiết bị của một người. Không bao giờ ném lỗi.
+
+    Subscription hết hạn (404/410) bị xóa ngay. Trả số thiết bị gửi được.
+    """
+    try:
+        subscriptions = await push_subscription_collection.find(
+            {"username": username}
+        ).to_list(length=MAX_PUSH_SUBSCRIPTIONS_PER_USER)
+        if not subscriptions:
+            return 0
+        _, private_pem = await get_vapid_keys()
+    except Exception:
+        logger.warning("Không chuẩn bị được thông báo đẩy cho %s.", username, exc_info=True)
+        return 0
+    payload_json = json.dumps(
+        {"title": title, "body": body, "url": url, "tag": tag, "kind": kind},
+        ensure_ascii=False,
+    )
+
+    async def deliver(subscription: dict) -> bool:
+        try:
+            status = await asyncio.to_thread(
+                _send_web_push_sync,
+                subscription, payload_json, private_pem, VAPID_SUBJECT, urgency, ttl,
+            )
+        except Exception:
+            logger.warning("Gửi thông báo đẩy thất bại cho %s.", username, exc_info=True)
+            return False
+        if status in {404, 410}:
+            # Thiết bị đã hủy đăng ký/hết hạn: dọn để lần sau khỏi gửi.
+            try:
+                await push_subscription_collection.delete_one(
+                    {"username": username, "endpoint": subscription["endpoint"]}
+                )
+            except Exception:
+                logger.warning("Không dọn được subscription hỏng của %s.", username)
+            return False
+        return 200 <= status < 300
+
+    results = await asyncio.gather(
+        *(deliver(subscription) for subscription in subscriptions),
+        return_exceptions=True,
+    )
+    return sum(1 for result in results if result is True)
+
+
+def schedule_push(coro) -> None:
+    """Chạy gửi push nền: lỗi push không bao giờ làm hỏng luồng chính."""
+    async def runner():
+        try:
+            await coro
+        except Exception:
+            logger.warning("Tác vụ thông báo đẩy nền thất bại.", exc_info=True)
+
+    try:
+        asyncio.get_running_loop().create_task(runner())
+    except RuntimeError:
+        coro.close()
+
+
+async def display_name_of(username: str) -> str:
+    try:
+        user = await user_collection.find_one(
+            {"username": username}, {"display_name": 1, "_id": 0}
+        )
+    except Exception:
+        user = None
+    return (user or {}).get("display_name") or username
+
+
+def push_snippet(content: str, limit: int = 120) -> str:
+    """Trích đoạn ngắn cho thông báo; tệp/ảnh không lộ đường dẫn."""
+    text = (content or "").strip()
+    if text.startswith("/uploads/"):
+        lowered = text.lower()
+        if lowered.endswith((".jpg", ".jpeg", ".png", ".gif", ".webp")):
+            return "📷 Đã gửi một ảnh"
+        if lowered.endswith((".mp4", ".webm")):
+            return "🎬 Đã gửi một video"
+        if lowered.endswith((".mp3", ".ogg", ".wav", ".m4a")):
+            return "🎤 Đã gửi một tin nhắn thoại"
+        return "📎 Đã gửi một tệp"
+    if len(text) > limit:
+        return text[: limit - 1].rstrip() + "…"
+    return text
+
+
+async def room_push_recipients(room: str, sender: str) -> list[str]:
+    """Người nhận push của một phòng chat (không gồm người gửi/bot)."""
+    if room == GOLD_SIGNALS_ROOM or room.startswith("inbox_"):
+        # Phòng công khai đông người: không đẩy để tránh spam toàn hệ thống.
+        return []
+    if room.startswith("group_"):
+        try:
+            group = await database["groups"].find_one({"_id": room}, {"members": 1})
+        except PyMongoError:
+            return []
+        return [
+            member for member in (group or {}).get("members", [])
+            if isinstance(member, str) and member != sender
+        ]
+    if room.startswith("chat_"):
+        # chat_<a>_<b> với a,b đã sắp xếp; username không chứa khoảng trắng
+        # nhưng có thể chứa dấu chấm/gạch — tách theo người gửi đã biết.
+        rest = room[len("chat_"):]
+        for candidate in (f"{sender}_", f"_{sender}"):
+            if rest.startswith(candidate):
+                return [rest[len(candidate):]]
+            if rest.endswith(candidate):
+                return [rest[: -len(candidate)]]
+    return []
+
+
+async def push_new_chat_message(room: str, sender: str, content: str) -> None:
+    """Báo đẩy tin nhắn mới cho người không đang mở đúng cuộc trò chuyện."""
+    recipients = await room_push_recipients(room, sender)
+    if not recipients:
+        return
+    sender_name = await display_name_of(sender)
+    body = push_snippet(content)
+    if room.startswith("group_"):
+        try:
+            group = await database["groups"].find_one({"_id": room}, {"name": 1})
+        except PyMongoError:
+            group = None
+        group_name = (group or {}).get("name") or "Nhóm chat"
+        title = f"{sender_name} · {group_name}"
+    else:
+        title = sender_name
+    for recipient in recipients:
+        if await manager.is_user_in_room(room, recipient):
+            continue  # Đang xem đúng cuộc trò chuyện: không báo trùng.
+        await send_push_to_user(
+            recipient, title, body,
+            url=f"/?open=chat&room={urllib.parse.quote(room)}",
+            tag=f"chat-{room}", kind="message",
+        )
+
+
+async def push_call_invite(room: str, caller: str, targets) -> None:
+    """Báo đẩy cuộc gọi đến, ưu tiên cao, kể cả khi đóng tab."""
+    caller_name = await display_name_of(caller)
+    for target in targets:
+        if target == caller:
+            continue
+        await send_push_to_user(
+            target,
+            "📞 Cuộc gọi đến",
+            f"{caller_name} đang gọi cho bạn",
+            url=f"/?open=chat&room={urllib.parse.quote(room)}",
+            tag=f"call-{room}", kind="call",
+            urgency="high", ttl=PUSH_CALL_TTL_SECONDS,
+        )
+
+
+@app.get("/api/push/vapid-public-key")
+async def get_push_public_key(_: Annotated[str, Depends(get_current_username)]):
+    """Khóa công khai VAPID để trình duyệt đăng ký (không chứa khóa riêng)."""
+    try:
+        public_key, _ = await get_vapid_keys()
+    except Exception as exc:
+        logger.warning("Không lấy được khóa VAPID.", exc_info=True)
+        raise HTTPException(
+            status_code=503, detail="Thông báo đẩy chưa sẵn sàng trên máy chủ."
+        ) from exc
+    return {"public_key": public_key}
+
+
+@app.post("/api/push/subscriptions", status_code=201)
+async def register_push_subscription(
+    data: PushSubscriptionSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Đăng ký thiết bị nhận thông báo cho tài khoản hiện tại (chống trùng)."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        # Cùng một trình duyệt đổi tài khoản: endpoint thuộc về người mới,
+        # không để tài khoản cũ còn nhận thông báo trên máy này.
+        await push_subscription_collection.delete_many(
+            {"endpoint": data.endpoint, "username": {"$ne": username}}
+        )
+        await push_subscription_collection.update_one(
+            {"username": username, "endpoint": data.endpoint},
+            {
+                "$set": {
+                    "keys": {"auth": data.keys.auth, "p256dh": data.keys.p256dh},
+                    "updated_at": now,
+                },
+                "$setOnInsert": {"created_at": now},
+            },
+            upsert=True,
+        )
+        total = await push_subscription_collection.count_documents({"username": username})
+        if total > MAX_PUSH_SUBSCRIPTIONS_PER_USER:
+            oldest = await push_subscription_collection.find(
+                {"username": username}
+            ).sort("updated_at", 1).to_list(length=total - MAX_PUSH_SUBSCRIPTIONS_PER_USER)
+            for stale in oldest:
+                await push_subscription_collection.delete_one({"_id": stale["_id"]})
+    except PyMongoError as exc:
+        raise HTTPException(
+            status_code=503, detail="Không thể đăng ký thông báo đẩy."
+        ) from exc
+    return {"status": "ok"}
+
+
+@app.delete("/api/push/subscriptions")
+async def unregister_push_subscription(
+    data: PushUnsubscribeSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Hủy đăng ký thông báo của thiết bị này cho tài khoản hiện tại."""
+    try:
+        await push_subscription_collection.delete_one(
+            {"username": username, "endpoint": data.endpoint}
+        )
+    except PyMongoError as exc:
+        raise HTTPException(
+            status_code=503, detail="Không thể hủy đăng ký thông báo đẩy."
+        ) from exc
+    return {"status": "ok"}
+
 
 
 class TetrisMatchManager:
@@ -3972,6 +5136,9 @@ async def websocket_endpoint(
                 message["_id"] = str(result.inserted_id)
                 message["created_at"] = message["created_at"].isoformat()
                 await manager.broadcast_to_room(room, message)
+                # Báo đẩy cho người không đang mở đúng cuộc trò chuyện
+                # (đóng tab/offline vẫn nhận); chạy nền, không chặn chat.
+                schedule_push(push_new_chat_message(room, username, message["content"]))
             elif msg_type == "message_delivered":
                 message_id = data.get("message_id")
                 if not isinstance(message_id, str) or not ObjectId.is_valid(message_id):
@@ -4129,6 +5296,9 @@ async def websocket_endpoint(
                         await manager.send_to_user_anywhere(
                             invite_target, invite_event
                         )
+                    # Đóng tab vẫn phải biết có cuộc gọi: đẩy ưu tiên cao.
+                    if invite_targets:
+                        schedule_push(push_call_invite(room, username, invite_targets))
                 elif action == "join":
                     joined, participants = await call_manager.join(call_room, call_id, username)
                     if not joined:
@@ -4557,6 +5727,48 @@ def _as_utc(value) -> datetime.datetime | None:
     return value.astimezone(datetime.timezone.utc)
 
 
+def effective_reactions(document: dict) -> list[dict]:
+    """Danh sách reaction hiệu lực: like cũ (mảng likes) tính là ❤️ love,
+    bản ghi reactions mới ghi đè cho cùng người dùng."""
+    by_user: dict[str, str] = {}
+    for name in document.get("likes", []) or []:
+        if isinstance(name, str) and name:
+            by_user[name] = "love"
+    for item in document.get("reactions", []) or []:
+        if isinstance(item, dict):
+            name = item.get("username")
+            reaction = item.get("reaction")
+            if isinstance(name, str) and name and reaction in REACTION_TYPES:
+                by_user[name] = reaction
+    return [{"username": name, "reaction": reaction} for name, reaction in by_user.items()]
+
+
+def reaction_summary(document: dict, username: str) -> dict:
+    reactions = effective_reactions(document)
+    counts: dict[str, int] = {}
+    for item in reactions:
+        counts[item["reaction"]] = counts.get(item["reaction"], 0) + 1
+    top = sorted(counts, key=lambda kind: (-counts[kind], REACTION_TYPES.index(kind)))
+    mine = next((item["reaction"] for item in reactions if item["username"] == username), None)
+    return {
+        "reaction_count": len(reactions),
+        "reaction_counts": counts,
+        "reactions_top": top[:3],
+        "my_reaction": mine,
+    }
+
+
+def _next_reactions(document: dict, username: str, reaction: str) -> tuple[list[dict], str | None]:
+    """Tính danh sách reactions mới khi đặt/đổi/bỏ (bấm lại cùng loại = bỏ)."""
+    current = effective_reactions(document)
+    mine = next((item["reaction"] for item in current if item["username"] == username), None)
+    kept = [item for item in current if item["username"] != username]
+    if mine == reaction:
+        return kept, None
+    kept.append({"username": username, "reaction": reaction})
+    return kept, reaction
+
+
 def present_story(story: dict, username: str, include_viewers: bool = False) -> dict:
     created_at = _as_utc(story.get("created_at"))
     expires_at = _as_utc(story.get("expires_at"))
@@ -4574,6 +5786,11 @@ def present_story(story: dict, username: str, include_viewers: bool = False) -> 
         "seen": is_mine or username in viewers,
         # Lượt xem chỉ chủ story mới thấy.
         "view_count": len(viewers) if is_mine else None,
+        "my_reaction": reaction_summary(story, username)["my_reaction"],
+        # Số cảm xúc chỉ chủ story thấy; người xem chỉ biết của mình.
+        "reaction_count": reaction_summary(story, username)["reaction_count"] if is_mine else None,
+        "reaction_counts": reaction_summary(story, username)["reaction_counts"] if is_mine else None,
+        "reactions_top": reaction_summary(story, username)["reactions_top"] if is_mine else None,
     }
     if include_viewers and is_mine:
         presented["viewers"] = viewers
@@ -4654,6 +5871,7 @@ async def create_story(
             "created_at": now,
             "expires_at": now + timedelta(seconds=STORY_TTL_SECONDS),
             "viewers": [],
+            "reactions": [],
         }
         result = await story_collection.insert_one(document)
         document["_id"] = result.inserted_id
@@ -4774,6 +5992,39 @@ async def mark_story_viewed(
     return {"status": "ok", "seen": True}
 
 
+@app.post("/api/stories/{story_id}/reaction")
+async def react_to_story(
+    story_id: str,
+    data: ReactionSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    story = await _get_live_story(story_id)
+    if story.get("username") == username:
+        raise HTTPException(status_code=400, detail="Bạn không thể thả cảm xúc cho story của mình.")
+    reactions, mine = _next_reactions(story, username, data.reaction)
+    try:
+        await story_collection.update_one(
+            {"_id": story["_id"]}, {"$set": {"reactions": reactions}}
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể thả cảm xúc.") from exc
+    summary = reaction_summary({"reactions": reactions}, username)
+    # Chỉ báo cho chủ story qua inbox (không phát cho mọi người).
+    await manager.send_to_user_anywhere(
+        story.get("username", ""),
+        {
+            "type": "story_reaction",
+            "username": username,
+            "story_id": story_id,
+            "reaction": mine,
+            "reaction_count": summary["reaction_count"],
+            "reaction_counts": summary["reaction_counts"],
+            "reactions_top": summary["reactions_top"],
+        },
+    )
+    return {"status": "ok", **summary}
+
+
 @app.delete("/api/stories/{story_id}")
 async def delete_story(
     story_id: str,
@@ -4820,8 +6071,9 @@ async def _feed_profiles(usernames) -> dict:
 def present_feed_post(post: dict, username: str, profile: dict | None = None) -> dict:
     profile = profile or {}
     created_at = _as_utc(post.get("created_at"))
-    likes = [name for name in post.get("likes", []) if isinstance(name, str)]
-    has_image = bool(post.get("content_type"))
+    summary = reaction_summary(post, username)
+    has_video = bool(post.get("video_content_type"))
+    has_image = bool(post.get("content_type")) and not has_video
     return {
         "id": str(post.get("_id")),
         "username": post.get("username", ""),
@@ -4831,10 +6083,19 @@ def present_feed_post(post: dict, username: str, profile: dict | None = None) ->
         "has_image": has_image,
         "image_url": f"/api/feed/{post.get('_id')}/image" if has_image else None,
         "content_type": post.get("content_type", ""),
+        "has_video": has_video,
+        "video_url": f"/api/feed/{post.get('_id')}/video" if has_video else None,
+        "video_content_type": post.get("video_content_type", ""),
+        "video_duration": post.get("video_duration") or 0,
+        "poster_url": (
+            f"/api/feed/{post.get('_id')}/poster" if post.get("has_poster") else None
+        ),
         "created_at": created_at.isoformat() if created_at else "",
         "is_mine": post.get("username") == username,
-        "like_count": len(likes),
-        "liked_by_me": username in likes,
+        # like_count/liked_by_me giữ cho client cũ; reactions là dữ liệu chính.
+        "like_count": summary["reaction_count"],
+        "liked_by_me": summary["my_reaction"] is not None,
+        **summary,
         "comment_count": int(post.get("comment_count") or 0),
     }
 
@@ -4857,7 +6118,7 @@ def present_feed_comment(comment: dict, username: str, profile: dict | None = No
 async def _get_feed_post(post_id: str, *, include_image: bool = False) -> dict:
     if not ObjectId.is_valid(post_id):
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.")
-    projection = None if include_image else {"image": 0}
+    projection = None if include_image else {"image": 0, "video": 0, "poster": 0}
     try:
         post = await feed_post_collection.find_one({"_id": ObjectId(post_id)}, projection)
     except PyMongoError as exc:
@@ -4867,41 +6128,85 @@ async def _get_feed_post(post_id: str, *, include_image: bool = False) -> dict:
     return post
 
 
+async def _read_upload_limited(file, max_bytes: int, too_big_detail: str) -> bytes:
+    chunks = []
+    total_size = 0
+    try:
+        while chunk := await file.read(256 * 1024):
+            total_size += len(chunk)
+            if total_size > max_bytes:
+                raise HTTPException(status_code=413, detail=too_big_detail)
+            chunks.append(chunk)
+    finally:
+        await file.close()
+    return b"".join(chunks)
+
+
 @app.post("/api/feed", status_code=201)
 async def create_feed_post(
     username: Annotated[str, Depends(get_current_username)],
     caption: Annotated[str, Form(max_length=MAX_FEED_CAPTION_LENGTH)] = "",
     file: Annotated[UploadFile | None, File()] = None,
+    poster: Annotated[UploadFile | None, File()] = None,
+    duration: Annotated[float, Form(ge=0, le=3600)] = 0,
 ):
     caption = caption.strip()
     image_data = None
     content_type = ""
+    video_data = None
+    video_content_type = ""
+    poster_data = None
     if file is not None and getattr(file, "filename", ""):
-        content_type = (getattr(file, "content_type", "") or "").split(";")[0].strip().lower()
-        signature_matches = STORY_IMAGE_SIGNATURES.get(content_type)
-        if not signature_matches:
+        file_type = (getattr(file, "content_type", "") or "").split(";")[0].strip().lower()
+        if file_type in FEED_VIDEO_TYPES:
+            # Video ngắn kiểu TikTok: giới hạn chặt vì Atlas M0 512 MB.
+            if duration and duration > MAX_FEED_VIDEO_SECONDS + 1:
+                await file.close()
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Video dài quá {MAX_FEED_VIDEO_SECONDS} giây. Hãy quay/chọn video ngắn hơn.",
+                )
+            video_data = await _read_upload_limited(
+                file, MAX_FEED_VIDEO_BYTES,
+                "Video vượt quá giới hạn 8 MB. Hãy quay video ngắn hơn hoặc giảm chất lượng.",
+            )
+            if not video_data or not FEED_VIDEO_TYPES[file_type](video_data[:16]):
+                raise HTTPException(status_code=400, detail="Nội dung tệp không phải video hợp lệ.")
+            video_content_type = file_type
+        elif file_type in STORY_IMAGE_SIGNATURES:
+            image_data = await _read_upload_limited(
+                file, MAX_FEED_IMAGE_BYTES,
+                "Ảnh vượt quá giới hạn 1,5 MB. Hãy chọn ảnh nhỏ hơn.",
+            )
+            if not image_data or not STORY_IMAGE_SIGNATURES[file_type](image_data[:16]):
+                raise HTTPException(status_code=400, detail="Nội dung tệp không phải ảnh hợp lệ.")
+            content_type = file_type
+        else:
             await file.close()
-            raise HTTPException(status_code=400, detail="Bảng tin chỉ nhận ảnh JPEG, PNG hoặc WebP.")
-        chunks = []
-        total_size = 0
-        try:
-            while chunk := await file.read(64 * 1024):
-                total_size += len(chunk)
-                if total_size > MAX_FEED_IMAGE_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="Ảnh vượt quá giới hạn 1,5 MB. Hãy chọn ảnh nhỏ hơn.",
-                    )
-                chunks.append(chunk)
-        finally:
-            await file.close()
-        image_data = b"".join(chunks)
-        if not image_data or not signature_matches(image_data[:16]):
-            raise HTTPException(status_code=400, detail="Nội dung tệp không phải ảnh hợp lệ.")
+            raise HTTPException(
+                status_code=400,
+                detail="Bảng tin chỉ nhận ảnh JPEG/PNG/WebP hoặc video MP4/WebM/MOV.",
+            )
     elif file is not None:
         await file.close()
-    if not caption and image_data is None:
-        raise HTTPException(status_code=400, detail="Hãy viết gì đó hoặc thêm một ảnh để đăng bài.")
+    if poster is not None and getattr(poster, "filename", ""):
+        # Ảnh bìa video = khung hình đầu, client trích và nén như ảnh thường.
+        poster_type = (getattr(poster, "content_type", "") or "").split(";")[0].strip().lower()
+        if video_data is not None and poster_type in STORY_IMAGE_SIGNATURES:
+            poster_data = await _read_upload_limited(
+                poster, MAX_FEED_IMAGE_BYTES, "Ảnh bìa video quá lớn."
+            )
+            if not poster_data or not STORY_IMAGE_SIGNATURES[poster_type](poster_data[:16]):
+                poster_data = None  # Bìa hỏng thì bỏ bìa, không chặn đăng video.
+        else:
+            await poster.close()
+    elif poster is not None:
+        await poster.close()
+    if not caption and image_data is None and video_data is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Hãy viết gì đó hoặc thêm một ảnh/video để đăng bài.",
+        )
 
     now = _story_now()
     try:
@@ -4918,8 +6223,14 @@ async def create_feed_post(
             "caption": caption,
             "image": image_data,
             "content_type": content_type,
+            "video": video_data,
+            "video_content_type": video_content_type,
+            "video_duration": round(float(duration), 1) if video_data else 0,
+            "poster": poster_data,
+            "has_poster": bool(poster_data),
             "created_at": now,
             "likes": [],
+            "reactions": [],
             "comment_count": 0,
         }
         result = await feed_post_collection.insert_one(document)
@@ -4954,20 +6265,26 @@ async def list_feed(
         query["_id"] = {"$lt": ObjectId(cursor)}
     try:
         # Lấy dư một bài để biết còn trang sau hay không.
-        posts = await feed_post_collection.find(query, {"image": 0}).sort(
+        posts = await feed_post_collection.find(query, {"image": 0, "video": 0, "poster": 0}).sort(
             "_id", -1
         ).to_list(length=limit + 1)
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Không thể tải bảng tin.") from exc
     has_more = len(posts) > limit
     posts = posts[:limit]
+    # Ưu tiên bài của bạn bè/người đang theo dõi (và bài của mình) lên
+    # trước trong mỗi trang tải; bài khác vẫn hiện ngay sau, phân trang
+    # cursor giữ nguyên nên không bài nào bị mất.
+    priority_authors = await friend_usernames(username) | await following_usernames(username)
+    priority_authors.add(username)
+    posts.sort(key=lambda post: post.get("username") not in priority_authors)
     profiles = await _feed_profiles([post.get("username", "") for post in posts])
     return {
         "posts": [
             present_feed_post(post, username, profiles.get(post.get("username", "")))
             for post in posts
         ],
-        "next_cursor": str(posts[-1]["_id"]) if has_more and posts else None,
+        "next_cursor": str(min(post["_id"] for post in posts)) if has_more and posts else None,
     }
 
 
@@ -4983,6 +6300,75 @@ async def get_feed_post_image(
     return Response(
         content=bytes(image_data),
         media_type=post.get("content_type", "image/jpeg"),
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/api/feed/{post_id}/video")
+async def get_feed_post_video(
+    post_id: str,
+    request: Request,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Phát video ngắn; hỗ trợ Range để tua và phát mượt trên điện thoại."""
+    post = await _get_feed_post(post_id, include_image=True)
+    video_data = post.get("video")
+    if not video_data:
+        raise HTTPException(status_code=404, detail="Bài đăng này không có video.")
+    data = bytes(video_data)
+    total = len(data)
+    media_type = post.get("video_content_type", "video/mp4")
+    headers = {
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+        "Accept-Ranges": "bytes",
+    }
+    range_header = request.headers.get("range", "")
+    match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+    if match and (match.group(1) or match.group(2)):
+        if match.group(1):
+            start = int(match.group(1))
+            end = int(match.group(2)) if match.group(2) else total - 1
+        else:  # bytes=-N: N byte cuối
+            start = max(0, total - int(match.group(2)))
+            end = total - 1
+        if start >= total or end < start:
+            return Response(
+                status_code=416,
+                headers={**headers, "Content-Range": f"bytes */{total}"},
+            )
+        end = min(end, total - 1)
+        return Response(
+            content=data[start:end + 1],
+            status_code=206,
+            media_type=media_type,
+            headers={
+                **headers,
+                "Content-Range": f"bytes {start}-{end}/{total}",
+                "Content-Length": str(end - start + 1),
+            },
+        )
+    return Response(
+        content=data, media_type=media_type,
+        headers={**headers, "Content-Length": str(total)},
+    )
+
+
+@app.get("/api/feed/{post_id}/poster")
+async def get_feed_post_poster(
+    post_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    post = await _get_feed_post(post_id, include_image=True)
+    poster_data = post.get("poster")
+    if not poster_data:
+        raise HTTPException(status_code=404, detail="Video này không có ảnh bìa.")
+    return Response(
+        content=bytes(poster_data),
+        media_type="image/jpeg",
         headers={
             "Cache-Control": "private, max-age=86400",
             "X-Content-Type-Options": "nosniff",
@@ -5010,42 +6396,93 @@ async def delete_feed_post(
     return {"status": "ok"}
 
 
+async def _apply_feed_reaction(post: dict, username: str, reaction: str) -> dict:
+    reactions, mine = _next_reactions(post, username, reaction)
+    try:
+        await feed_post_collection.update_one(
+            {"_id": post["_id"]},
+            {"$set": {"reactions": reactions}, "$pull": {"likes": username}},
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể cập nhật cảm xúc.") from exc
+    summary = reaction_summary({"reactions": reactions}, username)
+    owner = post.get("username", "")
+    if mine and owner and owner != username:
+        async def _push_reaction():
+            name = await display_name_of(username)
+            await send_push_to_user(
+                owner, "KaratChat",
+                f"{name} đã thả {REACTION_EMOJI.get(mine, '❤️')} vào bài đăng của bạn",
+                url="/?open=feed", tag=f"feed-{post['_id']}", kind="feed",
+            )
+        schedule_push(_push_reaction())
+    await manager.broadcast_to_inboxes(
+        {
+            "type": "feed_post_reaction",
+            "username": username,
+            "post_id": str(post["_id"]),
+            "reaction": mine,
+            **summary,
+            # Tương thích client cũ nghe sự kiện thích.
+            "like_count": summary["reaction_count"],
+        },
+        exclude_username=username,
+    )
+    return summary
+
+
+@app.post("/api/feed/{post_id}/reaction")
+async def react_to_feed_post(
+    post_id: str,
+    data: ReactionSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    post = await _get_feed_post(post_id)
+    summary = await _apply_feed_reaction(post, username, data.reaction)
+    return {
+        "status": "ok",
+        **summary,
+        "liked": summary["my_reaction"] is not None,
+        "like_count": summary["reaction_count"],
+    }
+
+
+@app.get("/api/feed/{post_id}/reactions")
+async def list_feed_reactions(
+    post_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    post = await _get_feed_post(post_id)
+    reactions = effective_reactions(post)
+    profiles = await _feed_profiles([item["username"] for item in reactions])
+    items = []
+    for item in reactions:
+        profile = profiles.get(item["username"], {})
+        items.append({
+            "username": item["username"],
+            "display_name": profile.get("display_name") or item["username"],
+            "avatar_url": profile.get("avatar_url", ""),
+            "reaction": item["reaction"],
+            "is_me": item["username"] == username,
+        })
+    items.sort(key=lambda item: REACTION_TYPES.index(item["reaction"]))
+    return {"reactions": items, **reaction_summary(post, username)}
+
+
 @app.post("/api/feed/{post_id}/like")
 async def toggle_feed_like(
     post_id: str,
     username: Annotated[str, Depends(get_current_username)],
 ):
+    """Tương thích cũ: bấm thích nhanh = thả/bỏ ❤️ love."""
     post = await _get_feed_post(post_id)
-    try:
-        # Thử thêm thích nguyên tử: chỉ khớp khi chưa thích; không khớp
-        # (đã thích rồi) thì gỡ thích. Tránh đọc-rồi-ghi đua nhau.
-        added = await feed_post_collection.update_one(
-            {"_id": post["_id"], "likes": {"$ne": username}},
-            {"$addToSet": {"likes": username}},
-        )
-        liked = bool(getattr(added, "modified_count", 0))
-        if not liked:
-            await feed_post_collection.update_one(
-                {"_id": post["_id"]},
-                {"$pull": {"likes": username}},
-            )
-        refreshed = await feed_post_collection.find_one(
-            {"_id": post["_id"]}, {"likes": 1}
-        )
-    except PyMongoError as exc:
-        raise HTTPException(status_code=503, detail="Không thể cập nhật lượt thích.") from exc
-    like_count = len((refreshed or {}).get("likes", []))
-    await manager.broadcast_to_inboxes(
-        {
-            "type": "feed_post_liked",
-            "username": username,
-            "post_id": post_id,
-            "like_count": like_count,
-            "liked": liked,
-        },
-        exclude_username=username,
-    )
-    return {"status": "ok", "liked": liked, "like_count": like_count}
+    summary = await _apply_feed_reaction(post, username, "love")
+    return {
+        "status": "ok",
+        "liked": summary["my_reaction"] is not None,
+        "like_count": summary["reaction_count"],
+        **summary,
+    }
 
 
 @app.get("/api/feed/{post_id}/comments")
@@ -5118,6 +6555,16 @@ async def create_feed_comment(
     comment_count = int((refreshed or {}).get("comment_count") or 0)
     profiles = await _feed_profiles([username])
     presented = present_feed_comment(document, username, profiles.get(username))
+    owner = post.get("username", "")
+    if owner and owner != username:
+        async def _push_comment():
+            name = await display_name_of(username)
+            await send_push_to_user(
+                owner, "KaratChat",
+                f"{name} đã bình luận: {push_snippet(data.text, 90)}",
+                url="/?open=feed", tag=f"feed-{post_id}", kind="feed",
+            )
+        schedule_push(_push_comment())
     await manager.broadcast_to_inboxes(
         {
             "type": "feed_comment_new",
@@ -5318,6 +6765,34 @@ async def get_uploaded_file(
         file_path,
         media_type=media_type,
         headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+# Icon PWA nhúng base64 trong app_icons.py (file text) thay cho file PNG
+# vật lý trong chat-app/ vì công cụ đẩy GitHub chỉ nhận UTF-8. Giải mã
+# một lần lúc khởi động; route đặt trước mount tĩnh để giữ nguyên URL
+# /icon-192.png, /icon-512.png mà manifest/service worker tham chiếu.
+APP_ICON_PNG_BYTES = {
+    192: base64.b64decode(ICON_192_PNG_BASE64),
+    512: base64.b64decode(ICON_512_PNG_BASE64),
+}
+
+
+@app.get("/icon-192.png", include_in_schema=False)
+async def get_app_icon_192():
+    return Response(
+        content=APP_ICON_PNG_BYTES[192],
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=604800"},
+    )
+
+
+@app.get("/icon-512.png", include_in_schema=False)
+async def get_app_icon_512():
+    return Response(
+        content=APP_ICON_PNG_BYTES[512],
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=604800"},
     )
 
 

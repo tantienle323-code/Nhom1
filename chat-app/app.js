@@ -432,7 +432,7 @@ async function loadProtectedMedia(element, url, fallbackUrl = "") {
 function setAvatarImage(element, value) {
     if (!element) return;
     const source = safeAvatarUrl(value || DEFAULT_AVATAR);
-    if (source.startsWith("/uploads/")) {
+    if (source.startsWith("/uploads/") || source.startsWith("/api/profile/")) {
         loadProtectedMedia(element, source, DEFAULT_AVATAR);
     } else {
         element.src = source;
@@ -466,6 +466,12 @@ function setAuthenticated(username, token, isAdmin, newRefreshToken = "") {
     if (chatStateTimer) clearInterval(chatStateTimer);
     chatStateTimer = setInterval(loadChatState, 15000);
     startGoldTicker();
+    // Module thông báo/kết bạn nằm cuối file: chờ script chạy xong hẳn.
+    setTimeout(() => {
+        initPushAfterLogin();
+        refreshFriendBadge();
+        handlePendingDeepLink();
+    }, 0);
 }
 
 function connectInboxSocket() {
@@ -489,7 +495,9 @@ function connectInboxSocket() {
         }
         if (data.type === "call_signal") handleCallSignal(data);
         if (data.type === "story_new" || data.type === "story_deleted") scheduleStoryReload();
+        if (data.type === "story_reaction") handleStoryReactionRealtime(data);
         if (typeof data.type === "string" && data.type.startsWith("feed_")) handleFeedRealtime(data);
+        if (typeof handleSocialRealtime === "function") handleSocialRealtime(data);
     };
     channel.onclose = () => {
         clearInterval(heartbeat);
@@ -507,6 +515,7 @@ function showLogin() {
 }
 
 function signOut(reload = true) {
+    if (typeof unregisterPushOnSignOut === "function") unregisterPushOnSignOut();
     if (inboxReconnectTimer) clearTimeout(inboxReconnectTimer);
     inboxReconnectTimer = null;
     if (inboxSocket) {
@@ -517,6 +526,7 @@ function signOut(reload = true) {
     closeCamera();
     resetStoryState();
     resetFeedState();
+    resetProfileState();
     finishVideoCall();
     resetMusicSyncSession(true);
     if (musicYouTubeFrame) {
@@ -665,6 +675,9 @@ function safeAvatarUrl(value) {
     if (/^\/uploads\/[a-f0-9]{32}\.(?:jpe?g|png|gif|webp)$/i.test(value || "")) {
         return value;
     }
+    if (/^\/api\/profile\/[A-Za-z0-9_.-]{3,30}\/(?:avatar|cover)(?:\?v=\d+)?$/.test(value || "")) {
+        return value;
+    }
     try {
         const url = new URL(value);
         return ["http:", "https:"].includes(url.protocol) ? url.href : DEFAULT_AVATAR;
@@ -685,6 +698,11 @@ function renderUsersList() {
         item.addEventListener("click", () => switchPrivateChat(user.username, user.avatar));
 
         const avatar = document.createElement("img");
+        avatar.title = "Xem trang cá nhân";
+        avatar.addEventListener("click", (event) => {
+            event.stopPropagation();
+            openProfilePage(user.username);
+        });
         setAvatarImage(avatar, user.avatar);
         avatar.alt = "";
         avatar.className = "tg-avatar";
@@ -4436,6 +4454,8 @@ async function loadFriendLists() {
             apiFetch("/friends"),
             apiFetch("/contacts"),
         ]);
+        updateFriendBadge(requests.length);
+        loadFriendSuggestions();
         friendRequestsList.replaceChildren();
         if (!requests.length) showFriendListMessage(friendRequestsList, "Chưa có lời mời kết bạn.");
         for (const request of requests) {
@@ -4595,7 +4615,7 @@ async function openMyProfile() {
 }
 
 myProfileBtn?.addEventListener("click", openMyProfile);
-appRailAvatarButton?.addEventListener("click", openMyProfile);
+appRailAvatarButton?.addEventListener("click", () => openProfilePage(currentUsername));
 
 if (profileAvatarFile) {
     profileAvatarFile.addEventListener("change", () => {
@@ -6561,6 +6581,28 @@ if (accessToken) {
     showLogin();
 }
 // ============================================================
+// CẢM XÚC kiểu Facebook — dùng chung Bảng tin + Story
+// ============================================================
+const REACTIONS = [
+    { type: "like", emoji: "👍", label: "Thích", color: "#0ea5e9" },
+    { type: "love", emoji: "❤️", label: "Yêu", color: "#ff6b5e" },
+    { type: "care", emoji: "🥰", label: "Thương", color: "#f59e0b" },
+    { type: "haha", emoji: "😆", label: "Haha", color: "#eab308" },
+    { type: "wow", emoji: "😮", label: "Wow", color: "#eab308" },
+    { type: "sad", emoji: "😢", label: "Buồn", color: "#38bdf8" },
+    { type: "angry", emoji: "😡", label: "Phẫn nộ", color: "#f97316" },
+];
+const REACTION_BY_TYPE = Object.fromEntries(REACTIONS.map((item) => [item.type, item]));
+
+function reactionTopEmojis(post) {
+    const top = Array.isArray(post.reactions_top) && post.reactions_top.length
+        ? post.reactions_top
+        : Object.entries(post.reaction_counts || {})
+            .sort((a, b) => b[1] - a[1]).slice(0, 3).map(([type]) => type);
+    return top.map((type) => REACTION_BY_TYPE[type]?.emoji || "").join("");
+}
+
+// ============================================================
 // STORY 24 GIỜ — chụp/chọn ảnh đăng story, xem toàn màn hình
 // ============================================================
 const storyBar = document.getElementById("story-bar");
@@ -6588,6 +6630,8 @@ const storyViewerDeleteButton = document.getElementById("story-viewer-delete-btn
 const storyViewerCloseButton = document.getElementById("story-viewer-close-btn");
 const storyViewerImage = document.getElementById("story-viewer-image");
 const storyViewerCaption = document.getElementById("story-viewer-caption");
+const storyReactionBar = document.getElementById("story-reaction-bar");
+const storyReactionSummary = document.getElementById("story-reaction-summary");
 const STORY_VIEW_MS = 5000;
 const STORY_MAX_IMAGE_BYTES = 1400 * 1024;
 
@@ -6994,6 +7038,7 @@ async function showCurrentStory() {
         storyViewerCaption.textContent = story.caption || "";
         storyViewerCaption.classList.toggle("hidden", !story.caption);
     }
+    renderStoryReactions(group, story);
     renderStoryProgress(0);
     startStoryTimer();
     try {
@@ -7009,6 +7054,69 @@ async function showCurrentStory() {
         renderStoryBar();
         apiFetch(`/stories/${encodeURIComponent(story.id)}/view`, { method: "POST" })
             .catch((error) => console.error("Không thể ghi nhận lượt xem story:", error));
+    }
+}
+
+function renderStoryReactions(group, story) {
+    if (!storyReactionBar || !storyReactionSummary) return;
+    storyReactionBar.replaceChildren();
+    storyReactionSummary.replaceChildren();
+    if (group.is_me) {
+        storyReactionBar.classList.add("hidden");
+        const count = story.reaction_count || 0;
+        storyReactionSummary.classList.toggle("hidden", !count);
+        if (count) {
+            storyReactionSummary.textContent = `${reactionTopEmojis(story)} ${count} cảm xúc`;
+        }
+        return;
+    }
+    storyReactionSummary.classList.add("hidden");
+    storyReactionBar.classList.remove("hidden");
+    for (const reaction of REACTIONS) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `story-reaction-btn${story.my_reaction === reaction.type ? " selected" : ""}`;
+        button.textContent = reaction.emoji;
+        button.title = reaction.label;
+        button.setAttribute("aria-label", reaction.label);
+        button.addEventListener("click", (event) => {
+            event.stopPropagation();
+            reactToStory(story, reaction, button);
+        });
+        storyReactionBar.append(button);
+    }
+}
+
+async function reactToStory(story, reaction, button) {
+    const fly = document.createElement("span");
+    fly.className = "story-reaction-fly";
+    fly.textContent = reaction.emoji;
+    button.append(fly);
+    setTimeout(() => fly.remove(), 900);
+    try {
+        const data = await apiFetch(`/stories/${encodeURIComponent(story.id)}/reaction`, {
+            method: "POST",
+            body: JSON.stringify({ reaction: reaction.type }),
+        });
+        story.my_reaction = data.my_reaction || null;
+        story.reaction_count = data.reaction_count;
+        story.reaction_counts = data.reaction_counts;
+        story.reactions_top = data.reactions_top;
+        const group = currentStoryGroup();
+        if (group && currentStory()?.id === story.id) renderStoryReactions(group, story);
+    } catch (error) {
+        showToast(error.message || "Không thể thả cảm xúc.", "error");
+    }
+}
+
+function handleStoryReactionRealtime(data) {
+    for (const group of storyGroups) {
+        const story = group.stories.find((item) => item.id === data.story_id);
+        if (!story) continue;
+        story.reaction_count = data.reaction_count;
+        story.reaction_counts = data.reaction_counts;
+        story.reactions_top = data.reactions_top;
+        if (currentStory()?.id === story.id) renderStoryReactions(group, story);
     }
 }
 
@@ -7169,6 +7277,9 @@ let feedPendingNewPosts = 0;
 const feedEntries = new Map(); // post_id -> { post, card, ...tham chiếu DOM }
 const feedImageUrls = new Map();
 let feedComposerBlob = null;
+let feedComposerVideoBlob = null;
+let feedComposerPosterBlob = null;
+let feedComposerVideoDuration = 0;
 let feedComposerPreviewUrl = "";
 let feedComposerStream = null;
 let feedPosting = false;
@@ -7193,6 +7304,7 @@ function openFeed() {
     document.getElementById("gold-dashboard")?.classList.add("hidden");
     document.getElementById("rail-gold-dashboard-btn")?.classList.remove("active");
     document.getElementById("rail-chat-btn")?.classList.remove("active");
+    document.getElementById("profile-panel")?.classList.add("hidden");
     feedPanel.classList.remove("hidden");
     railFeedButton?.classList.add("active");
     railFeedBadge?.classList.add("hidden");
@@ -7251,24 +7363,39 @@ async function feedImageObjectUrl(post) {
 
 function updateFeedCounts(entry) {
     const { post } = entry;
+    const total = post.reaction_count ?? post.like_count ?? 0;
     if (entry.likeCountEl) {
-        entry.likeCountEl.textContent = post.like_count > 0 ? `♥ ${post.like_count} lượt thích` : "";
+        entry.likeCountEl.textContent = total > 0
+            ? `${reactionTopEmojis(post) || "❤️"} ${total}`
+            : "";
+        entry.likeCountEl.title = "Xem ai đã thả cảm xúc";
     }
     if (entry.commentCountEl) {
         entry.commentCountEl.textContent = post.comment_count > 0 ? `${post.comment_count} bình luận` : "";
     }
     entry.countsRow?.classList.toggle(
         "hidden",
-        !(post.like_count > 0 || post.comment_count > 0),
+        !(total > 0 || post.comment_count > 0),
     );
     if (entry.likeButton) {
-        entry.likeButton.classList.toggle("liked", Boolean(post.liked_by_me));
-        entry.likeButton.setAttribute("aria-pressed", post.liked_by_me ? "true" : "false");
+        const mine = post.my_reaction ? REACTION_BY_TYPE[post.my_reaction] : null;
+        entry.likeButton.classList.toggle("liked", Boolean(mine));
+        entry.likeButton.setAttribute("aria-pressed", mine ? "true" : "false");
+        entry.likeButton.style.color = mine ? mine.color : "";
+        const icon = entry.likeButton.querySelector(".feed-reaction-icon");
+        const label = entry.likeButton.querySelector(".feed-reaction-label");
+        if (icon) icon.textContent = mine ? mine.emoji : "🤍";
+        if (label) label.textContent = mine ? mine.label : "Thích";
+    }
+    if (entry.reactionPicker) {
+        entry.reactionPicker.querySelectorAll(".feed-reaction-option").forEach((option) => {
+            option.classList.toggle("selected", option.dataset.reaction === post.my_reaction);
+        });
     }
 }
 
-function renderFeedPost(post, { prepend = false } = {}) {
-    if (!feedList || feedEntries.has(post.id)) return feedEntries.get(post.id) || null;
+function renderFeedPost(post, { prepend = false, container = feedList, registry = feedEntries } = {}) {
+    if (!container || registry.has(post.id)) return registry.get(post.id) || null;
     const card = document.createElement("article");
     card.className = "feed-post";
     card.dataset.feedPostId = post.id;
@@ -7283,7 +7410,14 @@ function renderFeedPost(post, { prepend = false } = {}) {
     const time = document.createElement("small");
     time.textContent = storyTimeAgo(post.created_at);
     identity.append(name, time);
-    header.append(feedAvatarElement(post.username, post.avatar_url), identity);
+    const headerAvatar = feedAvatarElement(post.username, post.avatar_url);
+    headerAvatar.classList.add("profile-clickable");
+    headerAvatar.title = "Xem trang cá nhân";
+    headerAvatar.addEventListener("click", () => openProfilePage(post.username));
+    name.classList.add("profile-clickable");
+    name.title = "Xem trang cá nhân";
+    name.addEventListener("click", () => openProfilePage(post.username));
+    header.append(headerAvatar, identity);
 
     const entry = {
         post,
@@ -7330,6 +7464,10 @@ function renderFeedPost(post, { prepend = false } = {}) {
         card.append(caption);
     }
 
+    if (post.has_video) {
+        card.append(createFeedVideoElement(post));
+    }
+
     if (post.has_image) {
         const imageButton = document.createElement("button");
         imageButton.type = "button";
@@ -7355,8 +7493,10 @@ function renderFeedPost(post, { prepend = false } = {}) {
 
     const countsRow = document.createElement("div");
     countsRow.className = "feed-post-counts";
-    const likeCountEl = document.createElement("span");
+    const likeCountEl = document.createElement("button");
+    likeCountEl.type = "button";
     likeCountEl.className = "feed-like-count";
+    likeCountEl.addEventListener("click", () => openReactionDetail(entry));
     const commentCountEl = document.createElement("button");
     commentCountEl.type = "button";
     commentCountEl.className = "feed-comment-count";
@@ -7366,17 +7506,57 @@ function renderFeedPost(post, { prepend = false } = {}) {
 
     const actions = document.createElement("div");
     actions.className = "feed-post-actions";
+    const likeWrap = document.createElement("div");
+    likeWrap.className = "feed-like-wrap";
     const likeButton = document.createElement("button");
     likeButton.type = "button";
     likeButton.className = "feed-action-btn feed-like-btn";
-    likeButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5S3.5 15.4 3.5 9.6A4.6 4.6 0 0 1 12 6.7a4.6 4.6 0 0 1 8.5 2.9c0 5.8-8.5 10.9-8.5 10.9Z"/></svg><span>Thích</span>';
-    likeButton.addEventListener("click", () => toggleFeedLike(entry));
+    likeButton.innerHTML = '<span class="feed-reaction-icon" aria-hidden="true">🤍</span><span class="feed-reaction-label">Thích</span>';
+    likeButton.title = "Bấm để thả ❤️, giữ hoặc rê chuột để chọn cảm xúc";
+    const reactionPicker = document.createElement("div");
+    reactionPicker.className = "feed-reaction-picker";
+    reactionPicker.setAttribute("role", "group");
+    reactionPicker.setAttribute("aria-label", "Chọn biểu tượng cảm xúc");
+    for (const reaction of REACTIONS) {
+        const option = document.createElement("button");
+        option.type = "button";
+        option.className = "feed-reaction-option";
+        option.dataset.reaction = reaction.type;
+        option.innerHTML = `<span aria-hidden="true">${reaction.emoji}</span><small>${reaction.label}</small>`;
+        option.title = reaction.label;
+        option.setAttribute("aria-label", reaction.label);
+        option.addEventListener("click", (event) => {
+            event.stopPropagation();
+            likeWrap.classList.remove("picker-open");
+            document.activeElement?.blur?.();
+            setFeedReaction(entry, reaction.type);
+        });
+        reactionPicker.append(option);
+    }
+    likeWrap.append(reactionPicker, likeButton);
+    // Bấm nhanh = ❤️ (hoặc bỏ cảm xúc hiện tại); hover/nhấn giữ mở thanh biểu tượng.
+    let pressTimer = null;
+    let longPressed = false;
+    likeButton.addEventListener("pointerdown", () => {
+        longPressed = false;
+        pressTimer = setTimeout(() => {
+            longPressed = true;
+            likeWrap.classList.add("picker-open");
+        }, 450);
+    });
+    ["pointerup", "pointerleave", "pointercancel"].forEach((name) =>
+        likeButton.addEventListener(name, () => clearTimeout(pressTimer)));
+    likeButton.addEventListener("click", () => {
+        if (longPressed) { longPressed = false; return; }
+        setFeedReaction(entry, entry.post.my_reaction || "love");
+    });
+    entry.reactionPicker = reactionPicker;
     const commentButton = document.createElement("button");
     commentButton.type = "button";
     commentButton.className = "feed-action-btn feed-comment-btn";
     commentButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 2v-6.5A7.5 7.5 0 1 1 20 11.5Z"/></svg><span>Bình luận</span>';
     commentButton.addEventListener("click", () => toggleFeedComments(entry));
-    actions.append(likeButton, commentButton);
+    actions.append(likeWrap, commentButton);
     card.append(actions);
 
     // Bình luận inline: danh sách + ô nhập, chỉ tải khi mở lần đầu.
@@ -7424,11 +7604,12 @@ function renderFeedPost(post, { prepend = false } = {}) {
         commentInput,
         commentSubmit,
     });
-    feedEntries.set(post.id, entry);
+    registry.set(post.id, entry);
+    entry.registry = registry;
     updateFeedCounts(entry);
-    if (prepend) feedList.prepend(card);
-    else feedList.append(card);
-    feedEmpty?.classList.add("hidden");
+    if (prepend) container.prepend(card);
+    else container.append(card);
+    if (container === feedList) feedEmpty?.classList.add("hidden");
     return entry;
 }
 
@@ -7474,20 +7655,88 @@ async function loadFeed(reset = false) {
     }
 }
 
-async function toggleFeedLike(entry) {
+async function setFeedReaction(entry, reactionType) {
     if (entry.likeButton.disabled) return;
     entry.likeButton.disabled = true;
     try {
-        const data = await apiFetch(`/feed/${encodeURIComponent(entry.post.id)}/like`, {
+        const data = await apiFetch(`/feed/${encodeURIComponent(entry.post.id)}/reaction`, {
             method: "POST",
+            body: JSON.stringify({ reaction: reactionType }),
         });
-        entry.post.liked_by_me = Boolean(data.liked);
-        entry.post.like_count = data.like_count;
+        Object.assign(entry.post, {
+            my_reaction: data.my_reaction || null,
+            reaction_count: data.reaction_count,
+            reaction_counts: data.reaction_counts,
+            reactions_top: data.reactions_top,
+            like_count: data.like_count,
+            liked_by_me: Boolean(data.liked),
+        });
         updateFeedCounts(entry);
+        syncProfilePostReaction(entry.post);
     } catch (error) {
-        showToast(error.message || "Không thể cập nhật lượt thích.", "error");
+        showToast(error.message || "Không thể thả cảm xúc.", "error");
     } finally {
         entry.likeButton.disabled = false;
+    }
+}
+
+async function openReactionDetail(entry) {
+    try {
+        const data = await apiFetch(`/feed/${encodeURIComponent(entry.post.id)}/reactions`);
+        document.getElementById("reaction-detail-modal")?.remove();
+        const modal = document.createElement("div");
+        modal.id = "reaction-detail-modal";
+        modal.className = "modal-overlay";
+        const card = document.createElement("section");
+        card.className = "reaction-detail-card";
+        card.setAttribute("role", "dialog");
+        card.setAttribute("aria-label", "Cảm xúc về bài đăng");
+        const title = document.createElement("h3");
+        title.textContent = "Cảm xúc về bài đăng";
+        const close = document.createElement("button");
+        close.type = "button";
+        close.className = "world-close-btn";
+        close.textContent = "×";
+        close.setAttribute("aria-label", "Đóng");
+        close.addEventListener("click", () => modal.remove());
+        const list = document.createElement("div");
+        list.className = "reaction-detail-list";
+        for (const item of data.reactions || []) {
+            const row = document.createElement("button");
+            row.type = "button";
+            row.className = "reaction-detail-row";
+            const reaction = REACTION_BY_TYPE[item.reaction];
+            row.append(
+                feedAvatarElement(item.username, item.avatar_url, "feed-avatar feed-avatar-small"),
+            );
+            const name = document.createElement("span");
+            name.textContent = item.display_name || item.username;
+            name.setAttribute("data-no-i18n", "");
+            const emoji = document.createElement("span");
+            emoji.className = "reaction-detail-emoji";
+            emoji.textContent = reaction ? reaction.emoji : "";
+            emoji.title = reaction ? reaction.label : "";
+            row.append(name, emoji);
+            row.addEventListener("click", () => {
+                modal.remove();
+                openProfilePage(item.username);
+            });
+            list.append(row);
+        }
+        if (!(data.reactions || []).length) {
+            const empty = document.createElement("p");
+            empty.className = "feed-empty";
+            empty.textContent = "Chưa có cảm xúc nào.";
+            list.append(empty);
+        }
+        card.append(close, title, list);
+        modal.append(card);
+        modal.addEventListener("click", (event) => {
+            if (event.target === modal) modal.remove();
+        });
+        document.body.append(modal);
+    } catch (error) {
+        showToast(error.message || "Không thể tải cảm xúc.", "error");
     }
 }
 
@@ -7507,10 +7756,13 @@ function renderFeedComment(entry, comment) {
     const time = document.createElement("small");
     time.textContent = storyTimeAgo(comment.created_at);
     bubble.append(name, text, time);
-    item.append(
-        feedAvatarElement(comment.username, comment.avatar_url, "feed-avatar feed-avatar-small"),
-        bubble,
-    );
+    const commentAvatar = feedAvatarElement(comment.username, comment.avatar_url, "feed-avatar feed-avatar-small");
+    commentAvatar.classList.add("profile-clickable");
+    commentAvatar.title = "Xem trang cá nhân";
+    commentAvatar.addEventListener("click", () => openProfilePage(comment.username));
+    name.classList.add("profile-clickable");
+    name.addEventListener("click", () => openProfilePage(comment.username));
+    item.append(commentAvatar, bubble);
     if (comment.is_mine || entry.post.is_mine) {
         const deleteButton = document.createElement("button");
         deleteButton.type = "button";
@@ -7607,6 +7859,7 @@ async function deleteFeedPost(entry) {
     try {
         await apiFetch(`/feed/${encodeURIComponent(entry.post.id)}`, { method: "DELETE" });
         removeFeedPost(entry.post.id);
+        removeProfilePost(entry.post.id);
         showToast("Đã xóa bài đăng.");
     } catch (error) {
         showToast(error.message || "Không thể xóa bài đăng.", "error");
@@ -7621,7 +7874,8 @@ function setFeedComposerStatus(message) {
 function updateFeedPostButtonState() {
     if (!feedPostButton) return;
     const hasText = Boolean((feedComposerText?.value || "").trim());
-    feedPostButton.disabled = feedPosting || !(hasText || feedComposerBlob);
+    feedPostButton.disabled = feedPosting
+        || !(hasText || feedComposerBlob || feedComposerVideoBlob);
 }
 
 function stopFeedCamera() {
@@ -7638,6 +7892,16 @@ function stopFeedCamera() {
 
 function showFeedPhotoPreview(blob) {
     feedComposerBlob = blob;
+    feedComposerVideoBlob = null;
+    feedComposerPosterBlob = null;
+    feedComposerVideoDuration = 0;
+    const videoPreview = document.getElementById("feed-composer-video-preview");
+    if (videoPreview) {
+        videoPreview.pause();
+        videoPreview.removeAttribute("src");
+        videoPreview.classList.add("hidden");
+    }
+    feedComposerPreview?.classList.remove("hidden");
     if (feedComposerPreviewUrl) URL.revokeObjectURL(feedComposerPreviewUrl);
     feedComposerPreviewUrl = URL.createObjectURL(blob);
     stopFeedCamera();
@@ -7649,6 +7913,16 @@ function showFeedPhotoPreview(blob) {
 
 function clearFeedPhoto() {
     feedComposerBlob = null;
+    feedComposerVideoBlob = null;
+    feedComposerPosterBlob = null;
+    feedComposerVideoDuration = 0;
+    const videoPreview = document.getElementById("feed-composer-video-preview");
+    if (videoPreview) {
+        videoPreview.pause();
+        videoPreview.removeAttribute("src");
+        videoPreview.classList.add("hidden");
+    }
+    feedComposerPreview?.classList.remove("hidden");
     if (feedComposerPreviewUrl) URL.revokeObjectURL(feedComposerPreviewUrl);
     feedComposerPreviewUrl = "";
     if (feedComposerPreview) feedComposerPreview.removeAttribute("src");
@@ -7718,14 +7992,29 @@ feedCaptureButton?.addEventListener("click", async () => {
 feedComposerRemovePhotoButton?.addEventListener("click", clearFeedPhoto);
 feedPostButton?.addEventListener("click", async () => {
     const caption = (feedComposerText?.value || "").trim();
-    if (feedPosting || (!caption && !feedComposerBlob)) return;
+    if (feedPosting || (!caption && !feedComposerBlob && !feedComposerVideoBlob)) return;
     feedPosting = true;
     updateFeedPostButtonState();
     setFeedComposerStatus("Đang đăng bài...");
     try {
         const formData = new FormData();
         formData.append("caption", caption);
-        if (feedComposerBlob) {
+        if (feedComposerVideoBlob) {
+            const extension = feedComposerVideoBlob.type.includes("webm") ? "webm"
+                : feedComposerVideoBlob.type.includes("quicktime") ? "mov" : "mp4";
+            formData.append(
+                "file",
+                new File([feedComposerVideoBlob], `feed-${Date.now()}.${extension}`,
+                    { type: feedComposerVideoBlob.type || "video/mp4" }),
+            );
+            if (feedComposerPosterBlob) {
+                formData.append(
+                    "poster",
+                    new File([feedComposerPosterBlob], "poster.jpg", { type: "image/jpeg" }),
+                );
+            }
+            formData.append("duration", String(feedComposerVideoDuration || 0));
+        } else if (feedComposerBlob) {
             formData.append(
                 "file",
                 new File([feedComposerBlob], `feed-${Date.now()}.jpg`, { type: "image/jpeg" }),
@@ -7768,6 +8057,10 @@ if (feedSentinel && feedScroll && "IntersectionObserver" in window) {
     ).observe(feedSentinel);
 }
 document.addEventListener("click", (event) => {
+    if (!event.target.closest?.(".feed-like-wrap")) {
+        document.querySelectorAll(".feed-like-wrap.picker-open").forEach((wrap) =>
+            wrap.classList.remove("picker-open"));
+    }
     if (!event.target.closest?.(".feed-post-menu-wrap")) {
         document.querySelectorAll(".feed-post-menu").forEach((menu) =>
             menu.classList.add("hidden"));
@@ -7810,9 +8103,14 @@ function handleFeedRealtime(data) {
         return;
     }
     if (!entry) return; // Bài chưa tải trong bảng tin: không cần làm gì.
-    if (data.type === "feed_post_liked" && typeof data.like_count === "number") {
-        entry.post.like_count = data.like_count;
+    if ((data.type === "feed_post_reaction" || data.type === "feed_post_liked")
+        && typeof data.reaction_count === "number") {
+        entry.post.reaction_count = data.reaction_count;
+        entry.post.reaction_counts = data.reaction_counts;
+        entry.post.reactions_top = data.reactions_top;
+        entry.post.like_count = data.like_count ?? data.reaction_count;
         updateFeedCounts(entry);
+        syncProfilePostReaction(entry.post);
     } else if (data.type === "feed_comment_new") {
         if (typeof data.comment_count === "number") {
             entry.post.comment_count = data.comment_count;
@@ -7834,6 +8132,8 @@ function handleFeedRealtime(data) {
 function resetFeedState() {
     closeFeed();
     closeFeedLightbox();
+    if (typeof stopFeedVideoRecording === "function") stopFeedVideoRecording(true);
+    if (typeof closeReels === "function") closeReels();
     clearFeedPhoto();
     if (feedComposerText) feedComposerText.value = "";
     setFeedComposerStatus("");
@@ -7850,3 +8150,1241 @@ function resetFeedState() {
     updateFeedPostButtonState();
     myAvatarUrl = "";
 }
+
+// ============================================================
+// TRANG CÁ NHÂN kiểu Facebook — ảnh bìa, avatar, thống kê,
+// lưới bài đăng + dòng thời gian, story của chủ trang.
+// ============================================================
+const profilePanel = document.getElementById("profile-panel");
+const profileScroll = document.getElementById("profile-scroll");
+const profileCoverImg = document.getElementById("profile-cover-img");
+const profileCoverPlaceholder = document.getElementById("profile-cover-placeholder");
+const profileCoverButton = document.getElementById("profile-cover-btn");
+const profileCoverInput = document.getElementById("profile-cover-input");
+const profilePageAvatar = document.getElementById("profile-page-avatar");
+const profileAvatarButton = document.getElementById("profile-avatar-btn");
+const profileAvatarPageInput = document.getElementById("profile-avatar-page-input");
+const profileDisplayName = document.getElementById("profile-display-name");
+const profileUsernameLine = document.getElementById("profile-username-line");
+const profileBioLine = document.getElementById("profile-bio-line");
+const profileEditButton = document.getElementById("profile-edit-btn");
+const profileMessageButton = document.getElementById("profile-message-btn");
+const profileEditForm = document.getElementById("profile-edit-form");
+const profileEditName = document.getElementById("profile-edit-name");
+const profileEditBio = document.getElementById("profile-edit-bio");
+const profileEditStatus = document.getElementById("profile-edit-status");
+const profileGrid = document.getElementById("profile-grid");
+const profilePostsList = document.getElementById("profile-posts");
+const profilePostsEmpty = document.getElementById("profile-posts-empty");
+const profileLoadMoreButton = document.getElementById("profile-load-more");
+const profileStoriesSection = document.getElementById("profile-stories-section");
+const profileStoriesEl = document.getElementById("profile-stories");
+
+let profilePageUsername = "";
+let profilePageData = null;
+let profileNextCursor = null;
+let profileLoadingPosts = false;
+const profileEntries = new Map();
+
+function isProfileOpen() {
+    return Boolean(profilePanel && !profilePanel.classList.contains("hidden"));
+}
+
+function closeProfilePage() {
+    profilePanel?.classList.add("hidden");
+}
+
+function resetProfileState() {
+    closeProfilePage();
+    profilePageUsername = "";
+    profilePageData = null;
+    profileNextCursor = null;
+    profileEntries.forEach((entry) => entry.card.remove());
+    profileEntries.clear();
+    profileGrid?.replaceChildren();
+    profileStoriesEl?.replaceChildren();
+}
+
+function removeProfilePost(postId) {
+    const entry = profileEntries.get(postId);
+    if (entry) {
+        entry.card.remove();
+        profileEntries.delete(postId);
+    }
+    profileGrid?.querySelector(`[data-profile-post-id="${postId}"]`)?.remove();
+}
+
+function syncProfilePostReaction(post) {
+    const entry = profileEntries.get(post.id);
+    if (!entry || entry.post === post) return;
+    Object.assign(entry.post, {
+        my_reaction: post.my_reaction,
+        reaction_count: post.reaction_count,
+        reaction_counts: post.reaction_counts,
+        reactions_top: post.reactions_top,
+        like_count: post.like_count,
+        liked_by_me: post.liked_by_me,
+    });
+    updateFeedCounts(entry);
+}
+
+async function openProfilePage(username) {
+    if (!username || !currentUsername || !profilePanel) return;
+    hideFeedPanel();
+    document.getElementById("gold-dashboard")?.classList.add("hidden");
+    document.getElementById("rail-gold-dashboard-btn")?.classList.remove("active");
+    document.getElementById("rail-feed-btn")?.classList.remove("active");
+    profilePanel.classList.remove("hidden");
+    profileScroll?.scrollTo({ top: 0 });
+    if (profilePageUsername !== username) {
+        profilePageUsername = username;
+        profileNextCursor = null;
+        profileEntries.forEach((entry) => entry.card.remove());
+        profileEntries.clear();
+        profileGrid?.replaceChildren();
+        profileStoriesEl?.replaceChildren();
+        profileEditForm?.classList.add("hidden");
+    }
+    try {
+        const data = await apiFetch(`/profile/${encodeURIComponent(username)}/page`);
+        if (profilePageUsername !== username) return;
+        profilePageData = data;
+        renderProfilePage(data);
+        await loadProfilePosts(true);
+    } catch (error) {
+        showToast(error.message || "Không thể tải trang cá nhân.", "error");
+    }
+}
+
+function renderProfilePage(data) {
+    const profile = data.profile || {};
+    const isMe = Boolean(profile.is_me);
+    if (profileDisplayName) profileDisplayName.textContent = profile.display_name || profile.username || "";
+    if (profileUsernameLine) profileUsernameLine.textContent = `@${profile.username || ""}`;
+    if (profileBioLine) {
+        profileBioLine.textContent = profile.bio || "";
+        profileBioLine.classList.toggle("hidden", !profile.bio);
+    }
+    if (profilePageAvatar) {
+        if (profile.avatar_url) {
+            setAvatarImage(profilePageAvatar, profile.avatar_url);
+        } else {
+            const initial = (profile.display_name || profile.username || "?").charAt(0).toUpperCase();
+            const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#0284c7"/></linearGradient></defs><rect width="160" height="160" fill="url(#g)"/><text x="80" y="104" font-family="Arial, sans-serif" font-size="72" font-weight="700" fill="#ffffff" text-anchor="middle">${initial}</text></svg>`;
+            profilePageAvatar.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+        }
+    }
+    const hasCover = Boolean(profile.cover_url);
+    profileCoverImg?.classList.toggle("hidden", !hasCover);
+    profileCoverPlaceholder?.classList.toggle("hidden", hasCover);
+    if (hasCover && profileCoverImg) loadProtectedMedia(profileCoverImg, profile.cover_url);
+    profileCoverButton?.classList.toggle("hidden", !isMe);
+    profileAvatarButton?.classList.toggle("hidden", !isMe);
+    profileEditButton?.classList.toggle("hidden", !isMe);
+    profileMessageButton?.classList.toggle("hidden", isMe);
+    const stats = data.stats || {};
+    const setStat = (id, value) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = String(value ?? 0);
+    };
+    setStat("profile-stat-posts", stats.post_count);
+    setStat("profile-stat-stories", stats.story_count);
+    setStat("profile-stat-friends", stats.friend_count);
+    setStat("profile-stat-followers", stats.follower_count);
+    setStat("profile-stat-following", stats.following_count);
+    if (typeof renderProfileRelationship === "function") {
+        renderProfileRelationship(data.relationship || {}, isMe, profile.username);
+    }
+    // Story đang hiển thị của chủ trang: bấm mở trình xem story.
+    const stories = Array.isArray(data.stories) ? data.stories : [];
+    profileStoriesSection?.classList.toggle("hidden", !stories.length);
+    profileStoriesEl?.replaceChildren();
+    stories.forEach((story) => {
+        const tile = document.createElement("button");
+        tile.type = "button";
+        tile.className = "profile-story-tile";
+        tile.title = "Xem story";
+        tile.setAttribute("aria-label", "Xem story");
+        const img = document.createElement("img");
+        img.alt = "Ảnh story";
+        tile.append(img);
+        storyImageObjectUrl(story).then((url) => { img.src = url; }).catch(() => {});
+        tile.addEventListener("click", async () => {
+            await loadStories();
+            openStoryViewer(profile.username);
+        });
+        profileStoriesEl?.append(tile);
+    });
+}
+
+async function loadProfilePosts(reset = false) {
+    if (!profilePageUsername || profileLoadingPosts) return;
+    if (!reset && !profileNextCursor && profileEntries.size) return;
+    profileLoadingPosts = true;
+    try {
+        const params = new URLSearchParams({ limit: "10" });
+        if (!reset && profileNextCursor) params.set("cursor", profileNextCursor);
+        const data = await apiFetch(
+            `/profile/${encodeURIComponent(profilePageUsername)}/posts?${params.toString()}`,
+        );
+        if (reset) {
+            profileEntries.forEach((entry) => entry.card.remove());
+            profileEntries.clear();
+            profileGrid?.replaceChildren();
+        }
+        for (const post of data.posts || []) {
+            renderFeedPost(post, { container: profilePostsList, registry: profileEntries });
+            renderProfileGridTile(post);
+        }
+        profileNextCursor = data.next_cursor || null;
+        profileLoadMoreButton?.classList.toggle("hidden", !profileNextCursor);
+        profilePostsEmpty?.classList.toggle("hidden", profileEntries.size > 0);
+    } catch (error) {
+        showToast(error.message || "Không thể tải bài đăng.", "error");
+    } finally {
+        profileLoadingPosts = false;
+    }
+}
+
+function renderProfileGridTile(post) {
+    if (!profileGrid || profileGrid.querySelector(`[data-profile-post-id="${post.id}"]`)) return;
+    const tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = "profile-grid-tile";
+    tile.dataset.profilePostId = post.id;
+    tile.title = "Mở bài đăng";
+    tile.setAttribute("aria-label", "Mở bài đăng");
+    if (post.has_image) {
+        const img = document.createElement("img");
+        img.alt = "Ảnh bài đăng";
+        img.loading = "lazy";
+        tile.append(img);
+        feedImageObjectUrl(post).then((url) => { img.src = url; }).catch(() => {});
+    } else {
+        const text = document.createElement("span");
+        text.className = "profile-grid-text";
+        text.textContent = post.caption || "";
+        text.setAttribute("data-no-i18n", "");
+        tile.append(text);
+    }
+    const badge = document.createElement("span");
+    badge.className = "profile-grid-badge";
+    const total = post.reaction_count ?? post.like_count ?? 0;
+    badge.textContent = `${reactionTopEmojis(post) || "🤍"} ${total} · 💬 ${post.comment_count || 0}`;
+    tile.append(badge);
+    tile.addEventListener("click", () => {
+        const entry = profileEntries.get(post.id);
+        if (!entry) return;
+        entry.card.scrollIntoView({ behavior: "smooth", block: "center" });
+        entry.card.classList.add("profile-post-highlight");
+        setTimeout(() => entry.card.classList.remove("profile-post-highlight"), 1600);
+    });
+    profileGrid.append(tile);
+}
+
+async function uploadProfileImage(kind, file) {
+    if (!file) return;
+    try {
+        const bitmap = await createImageBitmap(file);
+        const blob = await compressStoryImage(bitmap, bitmap.width, bitmap.height);
+        bitmap.close?.();
+        const formData = new FormData();
+        formData.append("file", new File([blob], `${kind}-${Date.now()}.jpg`, { type: "image/jpeg" }));
+        const data = await apiFetch(`/profile/me/${kind}`, { method: "POST", body: formData });
+        if (kind === "avatar") {
+            myAvatarUrl = data.avatar_url;
+            setAvatarImage(appRailAvatar, data.avatar_url);
+            updateFeedComposerAvatar();
+            showToast("Đã đổi ảnh đại diện.");
+        } else {
+            showToast("Đã đổi ảnh bìa.");
+        }
+        await openProfilePage(currentUsername);
+    } catch (error) {
+        showToast(error.message || "Không thể tải ảnh lên.", "error");
+    }
+}
+
+document.getElementById("profile-back-btn")?.addEventListener("click", () => {
+    closeProfilePage();
+    closeFeed();
+    closeGoldDashboard();
+});
+profileCoverButton?.addEventListener("click", () => profileCoverInput?.click());
+profileCoverInput?.addEventListener("change", () => {
+    uploadProfileImage("cover", profileCoverInput.files?.[0]);
+    profileCoverInput.value = "";
+});
+profileAvatarButton?.addEventListener("click", () => profileAvatarPageInput?.click());
+profileAvatarPageInput?.addEventListener("change", () => {
+    uploadProfileImage("avatar", profileAvatarPageInput.files?.[0]);
+    profileAvatarPageInput.value = "";
+});
+profileMessageButton?.addEventListener("click", () => {
+    const profile = profilePageData?.profile;
+    if (!profile) return;
+    closeProfilePage();
+    switchPrivateChat(profile.username, profile.avatar_url || DEFAULT_AVATAR);
+});
+profileEditButton?.addEventListener("click", () => {
+    const profile = profilePageData?.profile || {};
+    if (profileEditName) profileEditName.value = profile.display_name || "";
+    if (profileEditBio) profileEditBio.value = profile.bio || "";
+    if (profileEditStatus) profileEditStatus.textContent = "";
+    profileEditForm?.classList.toggle("hidden");
+});
+document.getElementById("profile-edit-cancel")?.addEventListener("click", () => {
+    profileEditForm?.classList.add("hidden");
+});
+profileEditForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+        // Lấy hồ sơ hiện tại để giữ nguyên số điện thoại/avatar khi lưu.
+        const current = await apiFetch(`/profile/${encodeURIComponent(currentUsername)}`);
+        await apiFetch(`/profile/${encodeURIComponent(currentUsername)}`, {
+            method: "PUT",
+            body: JSON.stringify({
+                display_name: (profileEditName?.value || "").trim(),
+                bio: (profileEditBio?.value || "").trim(),
+                avatar_url: current.avatar_url || "",
+                phone: current.phone || "",
+            }),
+        });
+        profileEditForm.classList.add("hidden");
+        showToast("Đã lưu hồ sơ.");
+        await openProfilePage(currentUsername);
+    } catch (error) {
+        if (profileEditStatus) profileEditStatus.textContent = error.message || "Không thể lưu hồ sơ.";
+    }
+});
+profileLoadMoreButton?.addEventListener("click", () => loadProfilePosts(false));
+
+// ============================================================
+// THÔNG BÁO ĐẨY (Web Push) — bật/tắt, đăng ký thiết bị,
+// mở đúng cuộc trò chuyện/bảng tin khi bấm thông báo.
+// ============================================================
+const railNotifyButton = document.getElementById("rail-notify-btn");
+const railNotifyDot = document.getElementById("rail-notify-dot");
+const pushToggleButton = document.getElementById("push-toggle-btn");
+const pushStatusText = document.getElementById("push-status-text");
+const pushIosHint = document.getElementById("push-ios-hint");
+let pushRegistration = null;
+let pushEnabled = false;
+let pushBusy = false;
+
+function pushSupported() {
+    return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+}
+
+function isIosDevice() {
+    return /iphone|ipad|ipod/i.test(navigator.userAgent)
+        || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function isStandaloneApp() {
+    return window.matchMedia("(display-mode: standalone)").matches
+        || window.navigator.standalone === true;
+}
+
+function urlBase64ToUint8Array(base64String) {
+    const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+    const raw = window.atob(base64);
+    const output = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) output[i] = raw.charCodeAt(i);
+    return output;
+}
+
+function renderPushState(message = "") {
+    const supported = pushSupported();
+    if (railNotifyDot) railNotifyDot.classList.toggle("hidden", !pushEnabled);
+    if (railNotifyButton) {
+        railNotifyButton.classList.toggle("active", pushEnabled);
+        railNotifyButton.title = pushEnabled ? "Thông báo đẩy: đang bật" : "Thông báo đẩy: tắt";
+        railNotifyButton.setAttribute("aria-label", railNotifyButton.title);
+    }
+    if (pushIosHint) {
+        pushIosHint.classList.toggle("hidden", !(isIosDevice() && !isStandaloneApp()));
+    }
+    if (pushToggleButton) {
+        pushToggleButton.disabled = pushBusy || !supported;
+        pushToggleButton.textContent = pushEnabled ? "Tắt thông báo" : "Bật thông báo";
+    }
+    if (pushStatusText) {
+        if (message) pushStatusText.textContent = message;
+        else if (!supported) {
+            pushStatusText.textContent = isIosDevice() && !isStandaloneApp()
+                ? "Hãy thêm KaratChat vào Màn hình chính để bật thông báo."
+                : "Trình duyệt này chưa hỗ trợ thông báo đẩy.";
+        } else if (Notification.permission === "denied") {
+            pushStatusText.textContent = "Thông báo đang bị chặn trong cài đặt trình duyệt. Hãy cho phép KaratChat gửi thông báo rồi thử lại.";
+        } else if (pushEnabled) {
+            pushStatusText.textContent = "Đang bật: tin nhắn và cuộc gọi sẽ báo ngay cả khi đóng tab.";
+        } else {
+            pushStatusText.textContent = "Đang tắt: bật để nhận tin nhắn và cuộc gọi ngay cả khi đóng tab.";
+        }
+    }
+}
+
+async function ensurePushRegistration() {
+    if (!pushSupported()) return null;
+    if (!pushRegistration) {
+        pushRegistration = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+    }
+    await navigator.serviceWorker.ready;
+    return pushRegistration;
+}
+
+async function syncPushSubscription() {
+    // Đã cấp quyền từ trước: đăng ký lại cho tài khoản hiện tại
+    // (đổi tài khoản trên cùng máy vẫn nhận đúng người).
+    if (!pushSupported() || Notification.permission !== "granted" || !currentUsername) {
+        pushEnabled = false;
+        renderPushState();
+        return;
+    }
+    try {
+        const registration = await ensurePushRegistration();
+        let subscription = await registration.pushManager.getSubscription();
+        if (!subscription) {
+            const data = await apiFetch("/push/vapid-public-key");
+            subscription = await registration.pushManager.subscribe({
+                userVisibleOnly: true,
+                applicationServerKey: urlBase64ToUint8Array(data.public_key),
+            });
+        }
+        await apiFetch("/push/subscriptions", {
+            method: "POST",
+            body: JSON.stringify(subscription.toJSON()),
+        });
+        pushEnabled = true;
+    } catch (error) {
+        console.error("Không đăng ký được thông báo đẩy:", error);
+        pushEnabled = false;
+    }
+    renderPushState();
+}
+
+async function initPushAfterLogin() {
+    renderPushState();
+    // Đăng ký service worker sớm để app cài được vào màn hình chính,
+    // kể cả khi chưa bật thông báo.
+    ensurePushRegistration().catch(() => {});
+    await syncPushSubscription();
+}
+
+async function enablePush() {
+    if (!pushSupported()) {
+        renderPushState();
+        showToast(
+            isIosDevice() && !isStandaloneApp()
+                ? "Hãy thêm KaratChat vào Màn hình chính rồi mở lại để bật thông báo."
+                : "Trình duyệt này chưa hỗ trợ thông báo đẩy.",
+            "error",
+        );
+        return;
+    }
+    pushBusy = true;
+    renderPushState("Đang bật thông báo…");
+    try {
+        await ensurePushRegistration().catch(() => null);
+        const permission = await Notification.requestPermission();
+        if (permission !== "granted") {
+            pushEnabled = false;
+            renderPushState();
+            showToast("Bạn chưa cho phép thông báo. Bật lại bất cứ lúc nào ở chuông trên thanh trái.", "error");
+            return;
+        }
+        await syncPushSubscription();
+        if (pushEnabled) showToast("Đã bật thông báo đẩy. Tin nhắn và cuộc gọi sẽ báo ngay cả khi đóng tab.");
+        else showToast("Chưa bật được thông báo, hãy thử lại sau ít phút.", "error");
+    } finally {
+        pushBusy = false;
+        renderPushState();
+    }
+}
+
+async function disablePush() {
+    pushBusy = true;
+    renderPushState("Đang tắt thông báo…");
+    try {
+        const registration = await ensurePushRegistration().catch(() => null);
+        const subscription = await registration?.pushManager.getSubscription();
+        if (subscription) {
+            await apiFetch("/push/subscriptions", {
+                method: "DELETE",
+                body: JSON.stringify({ endpoint: subscription.endpoint }),
+            }).catch(() => {});
+            await subscription.unsubscribe().catch(() => {});
+        }
+        pushEnabled = false;
+        showToast("Đã tắt thông báo đẩy trên thiết bị này.");
+    } finally {
+        pushBusy = false;
+        renderPushState();
+    }
+}
+
+async function togglePush() {
+    if (pushBusy) return;
+    if (pushEnabled) await disablePush();
+    else await enablePush();
+}
+
+function unregisterPushOnSignOut() {
+    // Hủy đăng ký phía máy chủ cho tài khoản sắp đăng xuất, để máy này
+    // không còn nhận thông báo của tài khoản cũ. Giữ subscription trình
+    // duyệt để đăng nhập lại bật nhanh.
+    if (!pushSupported() || !accessToken) return;
+    const token = accessToken;
+    navigator.serviceWorker.getRegistration("/").then(async (registration) => {
+        const subscription = await registration?.pushManager.getSubscription();
+        if (!subscription) return;
+        await fetch(`${API_URL}/push/subscriptions`, {
+            method: "DELETE",
+            keepalive: true,
+            headers: {
+                Authorization: `Bearer ${token}`,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ endpoint: subscription.endpoint }),
+        }).catch(() => {});
+    }).catch(() => {});
+    pushEnabled = false;
+}
+
+railNotifyButton?.addEventListener("click", togglePush);
+pushToggleButton?.addEventListener("click", togglePush);
+
+// Bấm thông báo khi app đang mở: service worker gửi đường dẫn cần mở.
+if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.addEventListener("message", (event) => {
+        if (event.data?.type === "karatchat-open" && event.data.url) {
+            pendingDeepLink = event.data.url;
+            handlePendingDeepLink();
+        }
+    });
+}
+
+// ============================================================
+// MỞ ĐÚNG CHỖ TỪ THÔNG BÁO (deep link ?open=...&room=...)
+// ============================================================
+let pendingDeepLink = location.search || "";
+
+function handlePendingDeepLink(attempt = 0) {
+    if (!pendingDeepLink || !currentUsername) return;
+    const params = new URLSearchParams(
+        pendingDeepLink.startsWith("?") ? pendingDeepLink : new URL(pendingDeepLink, location.origin).search,
+    );
+    const open = params.get("open");
+    const room = params.get("room") || "";
+    if (!open) { pendingDeepLink = ""; return; }
+    const done = () => {
+        pendingDeepLink = "";
+        history.replaceState(null, "", location.pathname);
+    };
+    if (open === "feed") { openFeed(); done(); return; }
+    if (open === "friends") { openContactsModal("friends"); done(); return; }
+    if (open === "chat" && room) {
+        if (room === GOLD_ROOM_ID) { switchGoldRoom(); done(); return; }
+        if (room.startsWith("group_")) {
+            const group = groups.find((item) => item.id === room);
+            if (group) { switchGroupChat(group); done(); return; }
+        } else if (room.startsWith("chat_")) {
+            const rest = room.slice("chat_".length);
+            let other = "";
+            if (rest.startsWith(`${currentUsername}_`)) other = rest.slice(currentUsername.length + 1);
+            else if (rest.endsWith(`_${currentUsername}`)) other = rest.slice(0, -(currentUsername.length + 1));
+            if (other) {
+                const known = users.find((user) => user.username === other);
+                switchPrivateChat(other, known?.avatar_url || DEFAULT_AVATAR);
+                done();
+                return;
+            }
+        }
+        // Danh sách nhóm/người chưa tải xong: thử lại vài lần.
+        if (attempt < 20) setTimeout(() => handlePendingDeepLink(attempt + 1), 500);
+        else done();
+        return;
+    }
+    done();
+}
+
+// ============================================================
+// KẾT BẠN + THEO DÕI — chấm đỏ, gợi ý, nút trên trang cá nhân
+// ============================================================
+const railFriendBadge = document.getElementById("rail-friend-badge");
+const friendSuggestionsList = document.getElementById("friend-suggestions-list");
+const profileFriendButton = document.getElementById("profile-friend-btn");
+const profileFollowButton = document.getElementById("profile-follow-btn");
+let profileRelationship = {};
+let profileRelationshipUsername = "";
+
+function updateFriendBadge(count) {
+    if (!railFriendBadge) return;
+    railFriendBadge.textContent = count > 9 ? "9+" : String(count || "");
+    railFriendBadge.classList.toggle("hidden", !count);
+}
+
+async function refreshFriendBadge() {
+    if (!currentUsername) return;
+    try {
+        const requests = await apiFetch("/friend-requests");
+        updateFriendBadge(requests.length);
+    } catch { /* chấm đỏ chỉ là phụ trợ */ }
+}
+
+async function loadFriendSuggestions() {
+    if (!friendSuggestionsList || !currentUsername) return;
+    try {
+        const suggestions = await apiFetch("/friends/suggestions?limit=10");
+        friendSuggestionsList.replaceChildren();
+        if (!suggestions.length) {
+            showFriendListMessage(friendSuggestionsList, "Chưa có gợi ý mới. Mọi người quen nhau hết rồi!");
+            return;
+        }
+        for (const user of suggestions) {
+            const item = createFriendItem(
+                { ...user, username: user.display_name || user.username },
+                [
+                    {
+                        label: "Kết bạn",
+                        className: "friend-item-action primary",
+                        onClick: async (button) => {
+                            button.disabled = true;
+                            try {
+                                await apiFetch("/friends/request", {
+                                    method: "POST",
+                                    body: JSON.stringify({ username: user.username }),
+                                });
+                                button.textContent = "Đã gửi";
+                                showToast(`Đã gửi lời mời kết bạn tới ${user.display_name || user.username}.`);
+                            } catch (error) {
+                                button.disabled = false;
+                                showToast(error.message || "Không thể gửi lời mời kết bạn.", "error");
+                            }
+                        },
+                    },
+                    {
+                        label: user.following ? "Đang theo dõi" : "Theo dõi",
+                        onClick: async (button) => {
+                            const following = button.textContent === "Đang theo dõi";
+                            button.disabled = true;
+                            try {
+                                await apiFetch(`/follow/${encodeURIComponent(user.username)}`, {
+                                    method: following ? "DELETE" : "POST",
+                                });
+                                button.textContent = following ? "Theo dõi" : "Đang theo dõi";
+                            } catch (error) {
+                                showToast(error.message || "Không thể cập nhật theo dõi.", "error");
+                            } finally {
+                                button.disabled = false;
+                            }
+                        },
+                    },
+                ],
+                () => {
+                    contactsModal?.classList.add("hidden");
+                    openProfilePage(user.username);
+                },
+            );
+            friendSuggestionsList.append(item);
+        }
+    } catch {
+        showFriendListMessage(friendSuggestionsList, "Không thể tải gợi ý kết bạn.");
+    }
+}
+
+function renderProfileRelationship(relationship, isMe, username) {
+    profileRelationship = relationship || {};
+    profileRelationshipUsername = username || "";
+    const show = !isMe && Boolean(username);
+    profileFriendButton?.classList.toggle("hidden", !show);
+    profileFollowButton?.classList.toggle("hidden", !show);
+    if (!show) return;
+    const status = profileRelationship.friend_status || "none";
+    if (profileFriendButton) {
+        profileFriendButton.textContent =
+            status === "friends" ? "✓ Bạn bè"
+            : status === "outgoing" ? "Đã gửi lời mời · Hủy"
+            : status === "incoming" ? "Chấp nhận kết bạn"
+            : "➕ Kết bạn";
+        profileFriendButton.classList.toggle("is-friend", status === "friends");
+    }
+    if (profileFollowButton) {
+        profileFollowButton.textContent = profileRelationship.following
+            ? "Đang theo dõi" : "Theo dõi";
+        profileFollowButton.classList.toggle("is-following", Boolean(profileRelationship.following));
+    }
+}
+
+profileFriendButton?.addEventListener("click", async () => {
+    const username = profileRelationshipUsername;
+    if (!username) return;
+    const status = profileRelationship.friend_status || "none";
+    profileFriendButton.disabled = true;
+    try {
+        if (status === "none") {
+            await apiFetch("/friends/request", {
+                method: "POST",
+                body: JSON.stringify({ username }),
+            });
+            showToast("Đã gửi lời mời kết bạn.");
+        } else if (status === "outgoing") {
+            await apiFetch(`/friends/request/${encodeURIComponent(username)}`, { method: "DELETE" });
+            showToast("Đã hủy lời mời kết bạn.");
+        } else if (status === "incoming" && profileRelationship.request_id) {
+            await apiFetch(
+                `/friend-requests/${encodeURIComponent(profileRelationship.request_id)}/accept`,
+                { method: "POST" },
+            );
+            showToast("Hai bạn đã trở thành bạn bè 🎉");
+            refreshFriendBadge();
+        } else if (status === "friends") {
+            if (!window.confirm("Hủy kết bạn với người này?")) return;
+            await apiFetch(`/friends/${encodeURIComponent(username)}`, { method: "DELETE" });
+            showToast("Đã hủy kết bạn.");
+        }
+        await openProfilePage(username);
+    } catch (error) {
+        showToast(error.message || "Không thể cập nhật kết bạn.", "error");
+    } finally {
+        profileFriendButton.disabled = false;
+    }
+});
+
+profileFollowButton?.addEventListener("click", async () => {
+    const username = profileRelationshipUsername;
+    if (!username) return;
+    profileFollowButton.disabled = true;
+    try {
+        await apiFetch(`/follow/${encodeURIComponent(username)}`, {
+            method: profileRelationship.following ? "DELETE" : "POST",
+        });
+        await openProfilePage(username);
+    } catch (error) {
+        showToast(error.message || "Không thể cập nhật theo dõi.", "error");
+    } finally {
+        profileFollowButton.disabled = false;
+    }
+});
+
+function handleSocialRealtime(data) {
+    if (!data || typeof data.type !== "string") return;
+    if (data.type === "friend_request_new") {
+        refreshFriendBadge();
+        showToast("Bạn có lời mời kết bạn mới 💌 Bấm biểu tượng bạn bè để xem.");
+        if (contactsModal && !contactsModal.classList.contains("hidden")) loadFriendLists();
+    } else if (data.type === "friend_request_accepted") {
+        showToast("Lời mời kết bạn của bạn đã được chấp nhận 🎉");
+        if (contactsModal && !contactsModal.classList.contains("hidden")) loadFriendLists();
+        if (isProfileOpen() && profilePageUsername === data.username) openProfilePage(data.username);
+    } else if (data.type === "friend_request_cancelled" || data.type === "friend_removed") {
+        refreshFriendBadge();
+        if (isProfileOpen() && profilePageUsername === data.username) openProfilePage(data.username);
+    } else if (data.type === "follow_new") {
+        showToast("Có người vừa bắt đầu theo dõi bạn ✨");
+        if (isProfileOpen() && profilePageUsername === currentUsername) openProfilePage(currentUsername);
+    } else if (data.type === "gold_alert_triggered") {
+        showToast("🔔 Giá vàng vừa chạm mốc cảnh báo của bạn! Bot đã nhắn riêng cho bạn.");
+    }
+}
+
+// ============================================================
+// VIDEO NGẮN KIỂU TIKTOK — đăng, phát tự động, xem dọc
+// Giới hạn: tối đa 60 giây và 8 MB (MongoDB Atlas 512 MB).
+// ============================================================
+const MAX_FEED_VIDEO_BYTES = 8 * 1024 * 1024;
+const MAX_FEED_VIDEO_SECONDS = 60;
+const feedVideoInput = document.getElementById("feed-video-input");
+const feedAddVideoButton = document.getElementById("feed-add-video-btn");
+const feedRecordVideoButton = document.getElementById("feed-record-video-btn");
+const feedComposerVideoPreview = document.getElementById("feed-composer-video-preview");
+const feedVideoUrls = new Map();
+let feedVideoRecorder = null;
+let feedVideoRecordStream = null;
+let feedVideoRecordChunks = [];
+let feedVideoRecordStartedAt = 0;
+let feedVideoRecordTimer = null;
+
+async function feedVideoObjectUrl(post) {
+    if (!feedVideoUrls.has(post.id)) {
+        const promise = (async () => {
+            const response = await fetch(`${API_BASE}${post.video_url}`, {
+                headers: { Authorization: `Bearer ${accessToken}` },
+            });
+            if (!response.ok) throw new Error(`Tải video thất bại (${response.status}).`);
+            return URL.createObjectURL(await response.blob());
+        })();
+        feedVideoUrls.set(post.id, promise);
+    }
+    return feedVideoUrls.get(post.id);
+}
+
+const feedVideoObserver = "IntersectionObserver" in window
+    ? new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+            const video = entry.target;
+            if (entry.isIntersecting && entry.intersectionRatio >= 0.55) {
+                video.play().catch(() => {});
+            } else {
+                video.pause();
+            }
+        }
+    }, { threshold: [0, 0.55, 1] })
+    : null;
+
+function createFeedVideoElement(post) {
+    const wrap = document.createElement("div");
+    wrap.className = "feed-video-wrap";
+    const video = document.createElement("video");
+    video.className = "feed-post-video";
+    video.muted = true;
+    video.loop = true;
+    video.playsInline = true;
+    video.preload = "metadata";
+    video.setAttribute("aria-label", "Video ngắn");
+    if (post.poster_url) {
+        fetch(`${API_BASE}${post.poster_url}`, {
+            headers: { Authorization: `Bearer ${accessToken}` },
+        }).then((response) => response.ok ? response.blob() : null)
+            .then((blob) => { if (blob) video.poster = URL.createObjectURL(blob); })
+            .catch(() => {});
+    }
+    feedVideoObjectUrl(post)
+        .then((url) => { video.src = url; })
+        .catch((error) => console.error("Không thể tải video:", error));
+    const muteButton = document.createElement("button");
+    muteButton.type = "button";
+    muteButton.className = "feed-video-mute-btn";
+    muteButton.textContent = "🔇";
+    muteButton.title = "Bật tiếng";
+    muteButton.setAttribute("aria-label", "Bật tiếng");
+    muteButton.addEventListener("click", (event) => {
+        event.stopPropagation();
+        video.muted = !video.muted;
+        muteButton.textContent = video.muted ? "🔇" : "🔊";
+        muteButton.title = video.muted ? "Bật tiếng" : "Tắt tiếng";
+        if (!video.muted) video.play().catch(() => {});
+    });
+    const reelButton = document.createElement("button");
+    reelButton.type = "button";
+    reelButton.className = "feed-video-reel-btn";
+    reelButton.textContent = "🎬 Xem dọc";
+    reelButton.title = "Xem video ngắn toàn màn hình";
+    reelButton.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openReels(post.id);
+    });
+    video.addEventListener("click", () => {
+        if (video.paused) video.play().catch(() => {});
+        else video.pause();
+    });
+    wrap.append(video, muteButton, reelButton);
+    feedVideoObserver?.observe(video);
+    return wrap;
+}
+
+function probeVideoBlob(blob) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(blob);
+        const video = document.createElement("video");
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = "metadata";
+        video.onloadedmetadata = () => resolve({ video, url, duration: video.duration });
+        video.onerror = () => {
+            URL.revokeObjectURL(url);
+            reject(new Error("Không đọc được video đã chọn."));
+        };
+        video.src = url;
+    });
+}
+
+async function extractVideoPoster(video) {
+    try {
+        await new Promise((resolve) => {
+            const done = () => resolve();
+            video.addEventListener("seeked", done, { once: true });
+            setTimeout(done, 800);
+            try { video.currentTime = Math.min(0.1, (video.duration || 1) / 2); }
+            catch { resolve(); }
+        });
+        if (!video.videoWidth) return null;
+        return await compressStoryImage(video, video.videoWidth, video.videoHeight);
+    } catch {
+        return null;
+    }
+}
+
+async function acceptFeedVideoBlob(blob, knownDuration = 0) {
+    if (blob.size > MAX_FEED_VIDEO_BYTES) {
+        showToast("Video vượt quá giới hạn 8 MB. Hãy quay video ngắn hơn hoặc giảm chất lượng.", "error");
+        return false;
+    }
+    setFeedComposerStatus("Đang xử lý video...");
+    try {
+        const { video, url, duration } = await probeVideoBlob(blob);
+        const seconds = Number.isFinite(duration) && duration > 0 ? duration : knownDuration;
+        if (seconds > MAX_FEED_VIDEO_SECONDS + 1) {
+            URL.revokeObjectURL(url);
+            setFeedComposerStatus("");
+            showToast(`Video dài quá ${MAX_FEED_VIDEO_SECONDS} giây. Hãy chọn video ngắn hơn.`, "error");
+            return false;
+        }
+        const poster = await extractVideoPoster(video);
+        feedComposerVideoBlob = blob;
+        feedComposerPosterBlob = poster;
+        feedComposerVideoDuration = Math.round((seconds || 0) * 10) / 10;
+        feedComposerBlob = null;
+        if (feedComposerPreviewUrl) URL.revokeObjectURL(feedComposerPreviewUrl);
+        feedComposerPreviewUrl = url;
+        stopFeedCamera();
+        feedComposerPreview?.classList.add("hidden");
+        if (feedComposerVideoPreview) {
+            feedComposerVideoPreview.src = url;
+            feedComposerVideoPreview.classList.remove("hidden");
+        }
+        feedComposerPreviewWrap?.classList.remove("hidden");
+        setFeedComposerStatus(
+            `Video ${Math.round(seconds || 0)} giây · ${(blob.size / 1024 / 1024).toFixed(1)} MB — sẵn sàng đăng.`,
+        );
+        updateFeedPostButtonState();
+        return true;
+    } catch (error) {
+        setFeedComposerStatus("");
+        showToast(error.message || "Không thể đọc video đã chọn.", "error");
+        return false;
+    }
+}
+
+feedAddVideoButton?.addEventListener("click", () => feedVideoInput?.click());
+feedVideoInput?.addEventListener("change", async () => {
+    const file = feedVideoInput.files?.[0];
+    feedVideoInput.value = "";
+    if (!file) return;
+    if (!/^video\/(mp4|webm|quicktime)$/.test(file.type)) {
+        showToast("Chỉ nhận video MP4, WebM hoặc MOV.", "error");
+        return;
+    }
+    await acceptFeedVideoBlob(file);
+});
+
+function stopFeedVideoRecording(discard = false) {
+    if (feedVideoRecordTimer) clearInterval(feedVideoRecordTimer);
+    feedVideoRecordTimer = null;
+    if (feedVideoRecorder && feedVideoRecorder.state !== "inactive") {
+        feedVideoRecorder._discard = discard;
+        feedVideoRecorder.stop();
+    }
+    feedVideoRecordStream?.getTracks().forEach((track) => track.stop());
+    feedVideoRecordStream = null;
+    if (feedRecordVideoButton) {
+        feedRecordVideoButton.querySelector("span").textContent = "Quay video";
+        feedRecordVideoButton.classList.remove("is-recording");
+    }
+}
+
+feedRecordVideoButton?.addEventListener("click", async () => {
+    if (feedVideoRecorder && feedVideoRecorder.state === "recording") {
+        stopFeedVideoRecording(false);
+        return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+        showToast("Trình duyệt không hỗ trợ quay video hoặc trang chưa được mở qua HTTPS.", "error");
+        return;
+    }
+    try {
+        feedVideoRecordStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: "environment", width: { ideal: 720 }, height: { ideal: 1280 } },
+            audio: true,
+        });
+        if (feedCameraPreview) {
+            feedCameraPreview.srcObject = feedVideoRecordStream;
+            feedCameraPreview.muted = true;
+            await feedCameraPreview.play();
+            feedCameraPreview.classList.remove("hidden");
+        }
+        const mimeType = [
+            "video/webm;codecs=vp9,opus",
+            "video/webm;codecs=vp8,opus",
+            "video/webm",
+            "video/mp4",
+        ].find((type) => MediaRecorder.isTypeSupported(type)) || "";
+        feedVideoRecorder = new MediaRecorder(feedVideoRecordStream, {
+            ...(mimeType ? { mimeType } : {}),
+            videoBitsPerSecond: 800_000,
+            audioBitsPerSecond: 64_000,
+        });
+        feedVideoRecordChunks = [];
+        feedVideoRecorder.ondataavailable = (event) => {
+            if (event.data?.size) feedVideoRecordChunks.push(event.data);
+        };
+        feedVideoRecorder.onstop = async () => {
+            const discard = feedVideoRecorder._discard;
+            const seconds = (Date.now() - feedVideoRecordStartedAt) / 1000;
+            const type = (feedVideoRecorder.mimeType || "video/webm").split(";")[0];
+            const blob = new Blob(feedVideoRecordChunks, { type });
+            feedVideoRecorder = null;
+            feedCameraPreview?.classList.add("hidden");
+            if (feedCameraPreview) feedCameraPreview.srcObject = null;
+            if (!discard && blob.size) await acceptFeedVideoBlob(blob, seconds);
+        };
+        feedVideoRecordStartedAt = Date.now();
+        feedVideoRecorder.start(250);
+        feedRecordVideoButton.classList.add("is-recording");
+        const label = feedRecordVideoButton.querySelector("span");
+        const tick = () => {
+            const elapsed = Math.floor((Date.now() - feedVideoRecordStartedAt) / 1000);
+            label.textContent = `Dừng quay (${elapsed}s/${MAX_FEED_VIDEO_SECONDS}s)`;
+            if (elapsed >= MAX_FEED_VIDEO_SECONDS) stopFeedVideoRecording(false);
+        };
+        tick();
+        feedVideoRecordTimer = setInterval(tick, 500);
+        setFeedComposerStatus("Đang quay video ngắn… bấm Dừng quay khi xong.");
+    } catch (error) {
+        stopFeedVideoRecording(true);
+        showToast("Không thể mở camera/micro. Hãy kiểm tra quyền truy cập và thử lại.", "error");
+    }
+});
+
+// ---------- Trình xem video ngắn dọc kiểu TikTok ----------
+const reelOverlay = document.getElementById("reel-overlay");
+const reelTrack = document.getElementById("reel-track");
+const reelEmpty = document.getElementById("reel-empty");
+let reelObserver = null;
+
+function collectReelPosts() {
+    const posts = new Map();
+    for (const entry of [...feedEntries.values(), ...profileEntries.values()]) {
+        if (entry.post.has_video) posts.set(entry.post.id, entry);
+    }
+    return [...posts.values()];
+}
+
+async function openReels(startPostId = "") {
+    if (!reelOverlay || !reelTrack) return;
+    let entries = collectReelPosts();
+    if (!entries.length && !feedLoadedOnce) {
+        await loadFeed(true);
+        entries = collectReelPosts();
+    }
+    reelTrack.replaceChildren();
+    reelEmpty?.classList.toggle("hidden", entries.length > 0);
+    for (const entry of entries) {
+        const post = entry.post;
+        const slide = document.createElement("section");
+        slide.className = "reel-slide";
+        slide.dataset.postId = post.id;
+        const video = document.createElement("video");
+        video.className = "reel-video";
+        video.muted = true;
+        video.loop = true;
+        video.playsInline = true;
+        video.preload = "metadata";
+        feedVideoObjectUrl(post).then((url) => { video.src = url; }).catch(() => {});
+        video.addEventListener("click", () => {
+            video.muted = !video.muted;
+            if (!video.muted) video.play().catch(() => {});
+            showToast(video.muted ? "Đã tắt tiếng video." : "Đã bật tiếng video.");
+        });
+        const meta = document.createElement("div");
+        meta.className = "reel-meta";
+        const author = document.createElement("strong");
+        author.textContent = post.display_name || post.username;
+        author.setAttribute("data-no-i18n", "");
+        const caption = document.createElement("p");
+        caption.textContent = post.caption || "";
+        caption.setAttribute("data-no-i18n", "");
+        const hint = document.createElement("small");
+        hint.textContent = "Bấm vào video để bật/tắt tiếng · vuốt để xem video khác";
+        meta.append(author, caption, hint);
+        const actions = document.createElement("div");
+        actions.className = "reel-actions";
+        const likeButton = document.createElement("button");
+        likeButton.type = "button";
+        likeButton.className = "reel-action-btn";
+        likeButton.innerHTML = "<span>❤️</span><small>Yêu</small>";
+        likeButton.addEventListener("click", () => setFeedReaction(entry, "love"));
+        const commentButton = document.createElement("button");
+        commentButton.type = "button";
+        commentButton.className = "reel-action-btn";
+        commentButton.innerHTML = "<span>💬</span><small>Bình luận</small>";
+        commentButton.addEventListener("click", () => {
+            closeReels();
+            openFeed();
+            toggleFeedComments(entry, true);
+            entry.card.scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+        actions.append(likeButton, commentButton);
+        slide.append(video, meta, actions);
+        reelTrack.append(slide);
+    }
+    reelOverlay.classList.remove("hidden");
+    reelObserver?.disconnect();
+    reelObserver = new IntersectionObserver((observed) => {
+        for (const item of observed) {
+            const video = item.target.querySelector("video");
+            if (!video) continue;
+            if (item.isIntersecting && item.intersectionRatio >= 0.6) {
+                video.play().catch(() => {});
+            } else {
+                video.pause();
+            }
+        }
+    }, { root: reelTrack, threshold: [0, 0.6, 1] });
+    reelTrack.querySelectorAll(".reel-slide").forEach((slide) => reelObserver.observe(slide));
+    const startSlide = startPostId
+        ? reelTrack.querySelector(`[data-post-id="${startPostId}"]`)
+        : reelTrack.querySelector(".reel-slide");
+    startSlide?.scrollIntoView({ block: "start" });
+}
+
+function closeReels() {
+    if (!reelOverlay || reelOverlay.classList.contains("hidden")) return;
+    reelTrack?.querySelectorAll("video").forEach((video) => video.pause());
+    reelObserver?.disconnect();
+    reelOverlay.classList.add("hidden");
+}
+
+function scrollReel(direction) {
+    if (!reelTrack) return;
+    reelTrack.scrollBy({ top: direction * reelTrack.clientHeight, behavior: "smooth" });
+}
+
+document.getElementById("feed-reels-btn")?.addEventListener("click", () => openReels());
+document.getElementById("reel-close-btn")?.addEventListener("click", closeReels);
+document.getElementById("reel-prev-btn")?.addEventListener("click", () => scrollReel(-1));
+document.getElementById("reel-next-btn")?.addEventListener("click", () => scrollReel(1));
+document.addEventListener("keydown", (event) => {
+    if (!reelOverlay || reelOverlay.classList.contains("hidden")) return;
+    if (event.key === "Escape") closeReels();
+    if (event.key === "ArrowDown") scrollReel(1);
+    if (event.key === "ArrowUp") scrollReel(-1);
+});
+
+// ============================================================
+// CẢNH BÁO GIÁ VÀNG CÁ NHÂN — đặt mốc, quản lý danh sách
+// ============================================================
+const goldAlertModal = document.getElementById("gold-alert-modal");
+const goldAlertList = document.getElementById("gold-alert-list");
+const goldAlertStatus = document.getElementById("gold-alert-status");
+const goldAlertCurrent = document.getElementById("gold-alert-current");
+
+function formatGoldPrice(value) {
+    return `$${Number(value || 0).toLocaleString("en-US", {
+        minimumFractionDigits: 2, maximumFractionDigits: 2,
+    })}`;
+}
+
+async function loadGoldAlerts() {
+    if (!goldAlertList) return;
+    try {
+        const [data, ticker] = await Promise.all([
+            apiFetch("/gold/alerts"),
+            apiFetch("/gold/ticker").catch(() => null),
+        ]);
+        if (goldAlertCurrent) {
+            goldAlertCurrent.textContent = ticker?.available
+                ? `Giá GC=F hiện tại: ${formatGoldPrice(ticker.price)}`
+                : "Chưa lấy được giá hiện tại, cảnh báo vẫn được lưu.";
+            const priceInput = document.getElementById("gold-alert-price");
+            if (ticker?.available && priceInput && !priceInput.value) {
+                priceInput.value = Math.round(ticker.price);
+            }
+        }
+        goldAlertList.replaceChildren();
+        if (!data.alerts.length) {
+            const empty = document.createElement("p");
+            empty.className = "friend-list-empty";
+            empty.textContent = "Chưa có cảnh báo nào. Đặt mốc đầu tiên ở trên nhé!";
+            goldAlertList.append(empty);
+            return;
+        }
+        for (const alert of data.alerts) {
+            const item = document.createElement("article");
+            item.className = `gold-alert-item${alert.active ? "" : " is-off"}`;
+            const info = document.createElement("div");
+            info.className = "gold-alert-info";
+            const title = document.createElement("strong");
+            title.textContent = alert.direction === "above"
+                ? `Chạm lên ${formatGoldPrice(alert.target_price)}`
+                : `Chạm xuống ${formatGoldPrice(alert.target_price)}`;
+            const detail = document.createElement("small");
+            detail.textContent = [
+                alert.active ? "Đang bật" : "Đang tắt",
+                alert.repeat ? "lặp lại" : "một lần",
+                alert.triggered_at ? "đã kích hoạt" : "",
+            ].filter(Boolean).join(" · ");
+            info.append(title, detail);
+            const toggle = document.createElement("button");
+            toggle.type = "button";
+            toggle.className = "friend-item-action";
+            toggle.textContent = alert.active ? "Tắt" : "Bật";
+            toggle.addEventListener("click", async () => {
+                toggle.disabled = true;
+                try {
+                    await apiFetch(`/gold/alerts/${encodeURIComponent(alert.id)}/toggle`, { method: "POST" });
+                    await loadGoldAlerts();
+                } catch (error) {
+                    showToast(error.message || "Không thể cập nhật cảnh báo.", "error");
+                    toggle.disabled = false;
+                }
+            });
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "friend-item-action";
+            remove.textContent = "Xóa";
+            remove.addEventListener("click", async () => {
+                remove.disabled = true;
+                try {
+                    await apiFetch(`/gold/alerts/${encodeURIComponent(alert.id)}`, { method: "DELETE" });
+                    await loadGoldAlerts();
+                } catch (error) {
+                    showToast(error.message || "Không thể xóa cảnh báo.", "error");
+                    remove.disabled = false;
+                }
+            });
+            item.append(info, toggle, remove);
+            goldAlertList.append(item);
+        }
+    } catch (error) {
+        if (goldAlertStatus) goldAlertStatus.textContent = error.message || "Không thể tải cảnh báo.";
+    }
+}
+
+document.getElementById("rail-gold-alert-btn")?.addEventListener("click", () => {
+    goldAlertModal?.classList.remove("hidden");
+    if (goldAlertStatus) goldAlertStatus.textContent = "";
+    loadGoldAlerts();
+});
+document.getElementById("gold-alert-close-btn")?.addEventListener("click", () => {
+    goldAlertModal?.classList.add("hidden");
+});
+goldAlertModal?.addEventListener("click", (event) => {
+    if (event.target === goldAlertModal) goldAlertModal.classList.add("hidden");
+});
+document.getElementById("gold-alert-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const direction = document.getElementById("gold-alert-direction")?.value || "above";
+    const price = Number(document.getElementById("gold-alert-price")?.value || 0);
+    const repeat = Boolean(document.getElementById("gold-alert-repeat")?.checked);
+    if (!price || price <= 0) {
+        if (goldAlertStatus) goldAlertStatus.textContent = "Hãy nhập mốc giá hợp lệ.";
+        return;
+    }
+    try {
+        await apiFetch("/gold/alerts", {
+            method: "POST",
+            body: JSON.stringify({
+                symbol: "GC=F", direction, target_price: price, repeat,
+            }),
+        });
+        if (goldAlertStatus) {
+            goldAlertStatus.textContent = "Đã tạo cảnh báo. Bot sẽ nhắn riêng và đẩy thông báo khi giá chạm mốc.";
+        }
+        await loadGoldAlerts();
+    } catch (error) {
+        if (goldAlertStatus) goldAlertStatus.textContent = error.message || "Không thể tạo cảnh báo.";
+    }
+});
